@@ -1,0 +1,1 @@
+# FurinaPlayer-macOS

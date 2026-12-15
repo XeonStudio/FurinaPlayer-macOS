@@ -6,8 +6,8 @@ cd "$ROOT_DIR"
 
 CONFIG="${1:-release}"
 ARCH_FLAGS=(--arch x86_64 --arch arm64)
-SHORT_VER="1.01.08.006"
-BUILD_NUM="1209"
+SHORT_VER="1.12.00.001"
+BUILD_NUM="1215"
 
 echo "Building Universal Binary ($CONFIG, x86_64 + arm64, macOS 12.0+)..."
 swift build -c "$CONFIG" "${ARCH_FLAGS[@]}"
@@ -43,20 +43,27 @@ else
 fi
 
 if [ -f "$SRC_RES_DIR/AppLogo.png" ]; then
-    ICONSET_DIR="$(mktemp -d)/FurinaPlayer.iconset"
+    ICONSET_WORK="$(mktemp -d)"
+    ICONSET_DIR="$ICONSET_WORK/FurinaPlayer.iconset"
+    ICON_MASTER="$ICONSET_WORK/AppIconMaster.png"
     mkdir -p "$ICONSET_DIR"
-    sips -z 16 16     "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
-    sips -z 32 32     "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
-    sips -z 32 32     "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
-    sips -z 64 64     "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
-    sips -z 128 128   "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
-    sips -z 256 256   "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
-    sips -z 256 256   "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
-    sips -z 512 512   "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
-    sips -z 512 512   "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
-    sips -z 1024 1024 "$SRC_RES_DIR/AppLogo.png" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
+    if [ -f "$ROOT_DIR/Scripts/generate_mac_icon.swift" ]; then
+        swift "$ROOT_DIR/Scripts/generate_mac_icon.swift" "$SRC_RES_DIR/AppLogo.png" "$ICON_MASTER" || cp "$SRC_RES_DIR/AppLogo.png" "$ICON_MASTER"
+    else
+        cp "$SRC_RES_DIR/AppLogo.png" "$ICON_MASTER"
+    fi
+    sips -z 16 16     "$ICON_MASTER" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
+    sips -z 32 32     "$ICON_MASTER" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
+    sips -z 32 32     "$ICON_MASTER" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
+    sips -z 64 64     "$ICON_MASTER" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
+    sips -z 128 128   "$ICON_MASTER" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
+    sips -z 256 256   "$ICON_MASTER" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
+    sips -z 256 256   "$ICON_MASTER" --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
+    sips -z 512 512   "$ICON_MASTER" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
+    sips -z 512 512   "$ICON_MASTER" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
+    sips -z 1024 1024 "$ICON_MASTER" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
     iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns" || true
-    rm -rf "$(dirname "$ICONSET_DIR")"
+    rm -rf "$ICONSET_WORK"
 fi
 
 printf "APPL????" > "$CONTENTS_DIR/PkgInfo"

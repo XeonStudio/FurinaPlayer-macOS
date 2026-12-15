@@ -64,7 +64,20 @@
     currentLang: 'zh-CN'
   };
 
+  const MAX_QUEUE_COVER_CACHE = 60;
   const queueCoverCache = new Map();
+  function setQueueCoverCache(key, val) {
+    if (!key || !val) return;
+    if (queueCoverCache.has(key)) {
+      queueCoverCache.delete(key);
+    }
+    queueCoverCache.set(key, val);
+    while (queueCoverCache.size > MAX_QUEUE_COVER_CACHE) {
+      const oldest = queueCoverCache.keys().next().value;
+      if (oldest === undefined) break;
+      queueCoverCache.delete(oldest);
+    }
+  }
 
   // --- DOM Elements Cache ---
   const $ = (id) => document.getElementById(id);
@@ -1050,7 +1063,7 @@
         els.notesInput.value = state.currentTrack ? `${state.currentTrack.title || ''} - ${state.currentTrack.artist || ''} (${state.currentTrack.album || ''})` : ph;
       }
     }
-    if (typeof renderStyleGallery === 'function') renderStyleGallery();
+    if (typeof renderStyleGalleryIfOpen === 'function') renderStyleGalleryIfOpen();
     if (typeof updateFurinaPlayerPresetBadge === 'function') updateFurinaPlayerPresetBadge();
 
     // Update Ribbon Tab names
@@ -1221,10 +1234,23 @@
         els.slideBgCover.style.filter = 'none';
         els.slideBgCover.style.transform = 'none';
         els.slideBgCover.style.opacity = '1';
+        if (state.currentRawCoverUrl) {
+          const rawBg = `url("${state.currentRawCoverUrl}")`;
+          if (els.slideBgCover.style.backgroundImage !== rawBg) {
+            els.slideBgCover.style.backgroundImage = rawBg;
+          }
+        }
       } else {
         els.slideBgCover.style.filter = '';
         els.slideBgCover.style.transform = '';
         els.slideBgCover.style.opacity = '';
+        const bgSrc = state.currentBlurredCoverUrl || state.currentRawCoverUrl;
+        if (bgSrc) {
+          const blurBg = `url("${bgSrc}")`;
+          if (els.slideBgCover.style.backgroundImage !== blurBg) {
+            els.slideBgCover.style.backgroundImage = blurBg;
+          }
+        }
       }
     }
     if (save) savePresetSettings();
@@ -1561,7 +1587,7 @@
         safeStorageSet('ppt_furinaplayer_page_style', 'none');
       }
       setSlideLayout(targetLayout, notify, save);
-      renderStyleGallery();
+      renderStyleGalleryIfOpen();
       updateFurinaPlayerPresetBadge();
       return;
     }
@@ -1582,7 +1608,7 @@
     if (notify && item) {
       showToast(`${getLocalizedPresetName(item)}`);
     }
-    renderStyleGallery();
+    renderStyleGalleryIfOpen();
     updateFurinaPlayerPresetBadge();
   }
 
@@ -1593,10 +1619,65 @@
     let mode = 'default';
     let particles = [];
     let gridState = null;
+    let cachedW = 0;
+    let cachedH = 0;
+    let bgResizeObserver = null;
+    let gradientCacheKey = '';
+    let cachedCrtGrad = null;
+    let cachedRainGrad = null;
+    let cachedLiquidGrads = null;
+    let cachedFlowGrad = null;
 
     function getPalette() {
       const bgObj = FURINAPLAYER_BG_MODES.find(b => b.id === mode);
       return bgObj?.swatches || ['#60a5fa', '#a78bfa', '#f472b6', '#38bdf8', '#34d399', '#0f172a'];
+    }
+
+    function ensureResizeObserver(canvas) {
+      if (!canvas) return;
+      if (!bgResizeObserver && typeof ResizeObserver !== 'undefined') {
+        bgResizeObserver = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const rect = entry.contentRect;
+            cachedW = Math.max(320, Math.round(rect.width * 0.5));
+            cachedH = Math.max(180, Math.round(rect.height * 0.5));
+          }
+        });
+        bgResizeObserver.observe(canvas);
+      }
+      if (!cachedW || !cachedH) {
+        const rect = canvas.getBoundingClientRect();
+        cachedW = Math.max(320, Math.round((rect.width || 640) * 0.5));
+        cachedH = Math.max(180, Math.round((rect.height || 360) * 0.5));
+      }
+    }
+
+    function ensureCachedGradients(ctx, pal, w, h) {
+      const key = `${mode}|${pal.join(',')}|${w}x${h}`;
+      if (gradientCacheKey === key) return;
+      gradientCacheKey = key;
+
+      cachedCrtGrad = ctx.createLinearGradient(0, -24, 0, 24);
+      cachedCrtGrad.addColorStop(0, 'transparent');
+      cachedCrtGrad.addColorStop(0.5, pal[0]);
+      cachedCrtGrad.addColorStop(1, 'transparent');
+
+      cachedRainGrad = ctx.createLinearGradient(0, -22, 0, 0);
+      cachedRainGrad.addColorStop(0, 'transparent');
+      cachedRainGrad.addColorStop(1, pal[0]);
+
+      const rad = Math.min(w, h) * 0.44;
+      cachedLiquidGrads = [0, 1, 2, 3].map((i) => {
+        const g = ctx.createRadialGradient(0, 0, 10, 0, 0, rad);
+        g.addColorStop(0, pal[i % 4]);
+        g.addColorStop(1, 'transparent');
+        return { grad: g, rad };
+      });
+
+      cachedFlowGrad = ctx.createLinearGradient(0, 0, w * 0.7, h);
+      cachedFlowGrad.addColorStop(0, 'transparent');
+      cachedFlowGrad.addColorStop(0.5, pal[0]);
+      cachedFlowGrad.addColorStop(1, 'transparent');
     }
 
     function initModeState(w, h) {
@@ -1624,6 +1705,7 @@
 
     function drawFrame(ctx, w, h, t) {
       const pal = getPalette();
+      ensureCachedGradients(ctx, pal, w, h);
       ctx.clearRect(0, 0, w, h);
 
       if (mode === 'sakura') {
@@ -1697,13 +1779,12 @@
           ctx.fillRect(0, y, w, 2);
         }
         const scanY = (t * 0.08) % (h + 60) - 30;
-        const grad = ctx.createLinearGradient(0, scanY - 24, 0, scanY + 24);
-        grad.addColorStop(0, 'transparent');
-        grad.addColorStop(0.5, pal[0]);
-        grad.addColorStop(1, 'transparent');
-        ctx.fillStyle = grad;
+        ctx.save();
+        ctx.translate(0, scanY);
+        ctx.fillStyle = cachedCrtGrad;
         ctx.globalAlpha = 0.35;
-        ctx.fillRect(0, scanY - 24, w, 48);
+        ctx.fillRect(0, -24, w, 48);
+        ctx.restore();
       } else if (mode === 'coverPixelTiles') {
         const step = 30;
         for (let x = step / 2; x < w; x += step) {
@@ -1757,15 +1838,15 @@
           ctx.fillRect(i * bw + 2, h - bh - 4, Math.max(4, bw - 4), 2.5);
         }
       } else if (mode === 'coverPixelRain') {
+        ctx.fillStyle = cachedRainGrad;
+        ctx.globalAlpha = 0.52;
         for (const p of particles) {
           p.y += p.vy * 2.4;
           if (p.y > h + 24) { p.y = -24; p.x = Math.random() * w; }
-          const g = ctx.createLinearGradient(p.x, p.y - 22, p.x, p.y);
-          g.addColorStop(0, 'transparent');
-          g.addColorStop(1, p.c);
-          ctx.fillStyle = g;
-          ctx.globalAlpha = 0.52;
-          ctx.fillRect(p.x, p.y - 22, 3, 22);
+          ctx.save();
+          ctx.translate(p.x, p.y);
+          ctx.fillRect(0, -22, 3, 22);
+          ctx.restore();
         }
       } else if (mode === 'coverTetris' && gridState) {
         const cw = w / gridState.cols;
@@ -1807,15 +1888,15 @@
         for (let i = 0; i < 4; i++) {
           const bx = w * (0.25 + 0.5 * (0.5 + 0.5 * Math.sin(t * 0.0005 + i * 1.7)));
           const by = h * (0.25 + 0.5 * (0.5 + 0.5 * Math.cos(t * 0.0006 + i * 1.3)));
-          const rad = Math.min(w, h) * 0.44;
-          const grad = ctx.createRadialGradient(bx, by, 10, bx, by, rad);
-          grad.addColorStop(0, pal[i % 4]);
-          grad.addColorStop(1, 'transparent');
-          ctx.fillStyle = grad;
+          const entry = cachedLiquidGrads[i];
+          ctx.save();
+          ctx.translate(bx, by);
+          ctx.fillStyle = entry.grad;
           ctx.globalAlpha = 0.34;
           ctx.beginPath();
-          ctx.arc(bx, by, rad, 0, Math.PI * 2);
+          ctx.arc(0, 0, entry.rad, 0, Math.PI * 2);
           ctx.fill();
+          ctx.restore();
         }
       } else if (mode === 'coverLiquid') {
         for (let r = 0; r < 4; r++) {
@@ -1831,15 +1912,14 @@
           ctx.stroke();
         }
       } else if (mode === 'flowingLight') {
+        ctx.fillStyle = cachedFlowGrad;
+        ctx.globalAlpha = 0.22;
         for (let i = 0; i < 3; i++) {
-          const x0 = w * (0.1 + 0.8 * (0.5 + 0.5 * Math.sin(t * 0.0004 + i * 2.1)));
-          const grad = ctx.createLinearGradient(x0, 0, w - x0, h);
-          grad.addColorStop(0, 'transparent');
-          grad.addColorStop(0.5, pal[i % 4]);
-          grad.addColorStop(1, 'transparent');
-          ctx.fillStyle = grad;
-          ctx.globalAlpha = 0.22;
-          ctx.fillRect(0, 0, w, h);
+          const x0 = w * (0.1 + 0.6 * (0.5 + 0.5 * Math.sin(t * 0.0004 + i * 2.1)));
+          ctx.save();
+          ctx.translate(x0 - w * 0.35, 0);
+          ctx.fillRect(0, 0, w * 0.7, h);
+          ctx.restore();
         }
       } else if (mode === 'coverPrism') {
         for (let i = 0; i < 6; i++) {
@@ -1992,7 +2072,7 @@
     }
 
     function loop(ts) {
-      if (!els.furinaPlayerBgCanvas || els.furinaPlayerBgCanvas.hidden) {
+      if (document.hidden || !els.furinaPlayerBgCanvas || els.furinaPlayerBgCanvas.hidden) {
         rafId = 0;
         return;
       }
@@ -2000,9 +2080,9 @@
       if (ts - lastTs < 33) return;
       lastTs = ts;
       const canvas = els.furinaPlayerBgCanvas;
-      const rect = canvas.getBoundingClientRect();
-      const targetW = Math.max(320, Math.round(rect.width * 0.5));
-      const targetH = Math.max(180, Math.round(rect.height * 0.5));
+      ensureResizeObserver(canvas);
+      const targetW = cachedW || 320;
+      const targetH = cachedH || 180;
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -2011,6 +2091,20 @@
       const ctx = canvas.getContext('2d');
       if (ctx) drawFrame(ctx, canvas.width, canvas.height, ts);
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        const bgItem = FURINAPLAYER_BG_MODES.find(b => b.id === mode);
+        if (bgItem && bgItem.kind === 'canvas' && els.furinaPlayerBgCanvas && !els.furinaPlayerBgCanvas.hidden && !rafId) {
+          rafId = requestAnimationFrame(loop);
+        }
+      }
+    });
 
     return {
       setMode(nextMode) {
@@ -2029,8 +2123,9 @@
           return;
         }
         els.furinaPlayerBgCanvas.hidden = false;
-        initModeState(els.furinaPlayerBgCanvas.width || 640, els.furinaPlayerBgCanvas.height || 360);
-        if (!rafId) rafId = requestAnimationFrame(loop);
+        ensureResizeObserver(els.furinaPlayerBgCanvas);
+        initModeState(cachedW || els.furinaPlayerBgCanvas.width || 640, cachedH || els.furinaPlayerBgCanvas.height || 360);
+        if (!document.hidden && !rafId) rafId = requestAnimationFrame(loop);
       }
     };
   })();
@@ -2051,7 +2146,7 @@
     if (notify) {
       showToast(`${getLocalizedPresetName(item)}`);
     }
-    renderStyleGallery();
+    renderStyleGalleryIfOpen();
     updateFurinaPlayerPresetBadge();
   }
 
@@ -2306,6 +2401,12 @@
     return card;
   }
 
+  function renderStyleGalleryIfOpen() {
+    if (els.pptStyleGalleryPopover && !els.pptStyleGalleryPopover.hidden) {
+      renderStyleGallery();
+    }
+  }
+
   function renderStyleGallery() {
     const activeStyle = state.settings.furinaPlayerPageStyle || 'none';
     const activeLayout = state.settings.slideLayout || 'ppt-vinyl';
@@ -2457,6 +2558,44 @@
   }
 
   let pendingCoverToken = 0;
+  let lastBlurredSourceUrl = '';
+  let cachedBlurredDataUrl = '';
+  function generatePreBlurredCoverDataUrl(img, url) {
+    if (!img || !img.naturalWidth || !img.naturalHeight) return url;
+    if (url && url === lastBlurredSourceUrl && cachedBlurredDataUrl) {
+      return cachedBlurredDataUrl;
+    }
+    try {
+      const tiny = document.createElement('canvas');
+      tiny.width = 40;
+      tiny.height = 40;
+      const tCtx = tiny.getContext('2d');
+      if (!tCtx) return url;
+      tCtx.drawImage(img, 0, 0, 40, 40);
+
+      const out = document.createElement('canvas');
+      out.width = 128;
+      out.height = 128;
+      const oCtx = out.getContext('2d');
+      if (!oCtx) return url;
+      oCtx.imageSmoothingEnabled = true;
+      oCtx.imageSmoothingQuality = 'high';
+      oCtx.drawImage(tiny, 0, 0, 128, 128);
+      oCtx.globalAlpha = 0.25;
+      oCtx.drawImage(tiny, -6, -6, 140, 140);
+      oCtx.drawImage(tiny, 6, -6, 116, 140);
+      oCtx.drawImage(tiny, -6, 6, 140, 116);
+      oCtx.globalAlpha = 1;
+
+      const dataUrl = out.toDataURL('image/jpeg', 0.82);
+      lastBlurredSourceUrl = url;
+      cachedBlurredDataUrl = dataUrl;
+      return dataUrl;
+    } catch {
+      return url;
+    }
+  }
+
   function applyCoverArt(url, trackId = null) {
     if (!url || typeof url !== 'string') return;
     // Reject tiny cross-mod WebP thumbnails (<12KB) when we already have a cover
@@ -2479,6 +2618,7 @@
     }
 
     state.currentCoverUrl = url;
+    state.currentRawCoverUrl = url;
     if (effTrackId) lastCoverTrackId = effTrackId;
 
     const myToken = ++pendingCoverToken;
@@ -2495,7 +2635,10 @@
       if (els.amCoverImg && els.amCoverImg.getAttribute('src') !== url) {
         els.amCoverImg.src = url;
       }
-      const nextBg = `url("${url}")`;
+      const blurredUrl = preImg.naturalWidth > 0 ? generatePreBlurredCoverDataUrl(preImg, url) : url;
+      state.currentBlurredCoverUrl = blurredUrl;
+      const bgSrc = state.settings.bgBlur === 0 ? url : blurredUrl;
+      const nextBg = `url("${bgSrc}")`;
       if (els.slideBgCover && els.slideBgCover.style.backgroundImage !== nextBg) {
         els.slideBgCover.style.backgroundImage = nextBg;
       }
@@ -2799,7 +2942,8 @@
   function setLyricsData(lyrics) {
     if (!lyrics) return;
     const lines = Array.isArray(lyrics.lines) ? lyrics.lines : [];
-    const hash = `${lyrics.kind || 'synced'}_${lines.length}_${lines[0]?.text || ''}_${lines[lines.length - 1]?.text || ''}`;
+    const tid = state.currentTrack?.id || lyrics.trackId || '';
+    const hash = `${tid}_${lyrics.kind || 'synced'}_${lines.length}_${lines[0]?.text || ''}_${lines[lines.length - 1]?.text || ''}`;
     if (hash === lastLyricsHash && state.lyrics.lines && state.lyrics.lines.length > 0) {
       // Deduplicated: same lyrics already loaded, do not wipe DOM or reset stats!
       return;
@@ -2813,16 +2957,15 @@
       if (lyrics.kind === 'instrumental') {
         els.lyricStateHint.textContent = '纯音乐伴奏';
       } else if (state.lyrics.lines.length > 0) {
-        els.lyricStateHint.textContent = `同步歌词 (${state.lyrics.lines.length} 行)`;
+        els.lyricStateHint.textContent = lyrics.kind === 'plain' ? `纯文本歌词 (${state.lyrics.lines.length} 行)` : `同步歌词 (${state.lyrics.lines.length} 行)`;
       } else {
-        els.lyricStateHint.textContent = '纯文本歌词';
+        els.lyricStateHint.textContent = '暂无歌词';
       }
     }
 
     renderLyricsList();
-    if (state.playback.positionSeconds) {
-      syncLyricsWithTime(state.playback.positionSeconds * 1000);
-    } else {
+    syncLyricsWithTime((state.playback.positionSeconds || 0) * 1000, true);
+    if (!state.playback.positionSeconds) {
       updateLyricWordStats(-1);
     }
   }
@@ -2967,7 +3110,8 @@
       }
     }
 
-    if ((activeIdx !== state.lyrics.currentIndex || force) && activeIdx >= 0) {
+    if ((activeIdx !== state.lyrics.currentIndex || force) && lines.length > 0) {
+      const focusIdx = activeIdx >= 0 ? activeIdx : 0;
       state.lyrics.currentIndex = activeIdx;
       updateLyricWordStats(activeIdx);
       const curLayout = state.settings.slideLayout || 'ppt-vinyl';
@@ -2976,17 +3120,17 @@
       if (els.lyricsLinesList) {
         const allRows = els.lyricsLinesList.querySelectorAll('.lyric-row');
         allRows.forEach((r, idx) => {
-          const isActive = (idx === activeIdx);
+          const isActive = (activeIdx >= 0 && idx === activeIdx);
           if (r.classList.contains('active') !== isActive) {
             r.classList.toggle('active', isActive);
           }
-          const dist = Math.abs(idx - activeIdx);
+          const dist = Math.abs(idx - focusIdx);
           const distBucket = dist <= 3 ? String(dist) : 'far';
           if (r.dataset.focusDistance !== distBucket) {
             r.dataset.focusDistance = distBucket;
           }
         });
-        const activeEl = allRows[activeIdx];
+        const activeEl = allRows[focusIdx];
         if (activeEl && els.lyricsScrollContainer && curLayout === 'ppt-vinyl') {
           const containerH = els.lyricsScrollContainer.clientHeight;
           const targetTop = activeEl.offsetTop - (containerH / 2) + (activeEl.clientHeight / 2);
@@ -3140,8 +3284,43 @@
     }
   }
 
+  let thumbCoverObserver = null;
+  function ensureThumbCoverObserver() {
+    if (thumbCoverObserver || typeof IntersectionObserver === 'undefined') return null;
+    thumbCoverObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const card = entry.target;
+        thumbCoverObserver.unobserve(card);
+        const img = card.querySelector('img.thumb-slide-bg');
+        if (img && img.dataset.src && !img.getAttribute('src')) {
+          img.src = img.dataset.src;
+          delete img.dataset.src;
+        } else {
+          const reqUrl = card.dataset.pendingRemoteCover;
+          if (reqUrl) {
+            delete card.dataset.pendingRemoteCover;
+            sendModBridge('furinaplayer:powerpoint:requestCover', {
+              trackId: card.dataset.trackId || null,
+              queueId: card.dataset.queueId || null,
+              url: reqUrl,
+              isThumb: true
+            });
+          }
+        }
+      }
+    }, {
+      root: els.thumbnailsList || null,
+      rootMargin: '220px 0px'
+    });
+    return thumbCoverObserver;
+  }
+
   function renderSlideThumbnails() {
     if (!els.thumbnailsList) return;
+    if (thumbCoverObserver) {
+      thumbCoverObserver.disconnect();
+    }
     els.thumbnailsList.innerHTML = '';
 
     const items = state.queue.items || [];
@@ -3157,12 +3336,14 @@
       return;
     }
 
+    const frag = document.createDocumentFragment();
     items.forEach((item, index) => {
       const slideNum = index + 1;
       const isActive = index === state.queue.currentIndex;
       const card = createThumbnailCard(slideNum, item, isActive);
-      els.thumbnailsList.appendChild(card);
+      frag.appendChild(card);
     });
+    els.thumbnailsList.appendChild(frag);
   }
 
   function createThumbnailCard(slideNum, item, isActive) {
@@ -3188,35 +3369,49 @@
     if (typeof rawCover === 'string' && rawCover.includes('furinaplayer-cover://thumb/')) {
       rawCover = rawCover.replace('furinaplayer-cover://thumb/', 'furinaplayer-cover://album/');
     }
-    let coverSrc = (trackId ? queueCoverCache.get(trackId) : '') || (queueId ? queueCoverCache.get(queueId) : '') || (rawCover ? queueCoverCache.get(rawCover) : '') || '';
+    let coverSrc = (trackId ? queueCoverCache.get(trackId) : '') || '';
     if (!coverSrc) {
-      if (rawCover.startsWith('data:') || rawCover.startsWith('furinaplayer-cover:')) {
+      if (rawCover.startsWith('data:') || rawCover.startsWith('furinaplayer-cover:') || rawCover.startsWith('furina-theme:')) {
         coverSrc = rawCover;
       } else if (isActive && state.currentCoverUrl && (trackId && (state.currentTrack?.id === trackId || state.playback?.currentTrackId === trackId))) {
         coverSrc = state.currentCoverUrl;
       }
     }
 
+    const observer = ensureThumbCoverObserver();
     if (coverSrc) {
       const img = document.createElement('img');
       img.className = 'thumb-slide-bg';
-      img.src = coverSrc;
+      img.loading = 'lazy';
+      img.decoding = 'async';
       img.alt = '';
-      card.appendChild(img);
+      if (observer && !isActive) {
+        img.dataset.src = coverSrc;
+        card.appendChild(img);
+        observer.observe(wrap);
+      } else {
+        img.src = coverSrc;
+        card.appendChild(img);
+      }
     } else {
       const placeholder = document.createElement('div');
       placeholder.className = 'thumb-slide-bg thumb-placeholder';
       placeholder.innerHTML = '<svg viewBox="0 0 64 64" class="ico fluent-svg" fill="none"><defs><linearGradient id="fl90_note_grad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#b4b2af"/><stop offset="100%" stop-color="#797775"/></linearGradient></defs><rect x="6" y="6" width="52" height="52" rx="10" fill="#e1dfdd" fill-opacity="0.2" stroke="#8a8886" stroke-width="2" stroke-dasharray="4 4"/><circle cx="32" cy="32" r="14" fill="#a19f9d" fill-opacity="0.3"/><circle cx="32" cy="32" r="5" fill="#8a8886"/><path d="M42 20v18a6 6 0 1 1-5-5.9V26l-14 3v13a6 6 0 1 1-5-5.9V24a3 3 0 0 1 2.4-2.9l18-3.9a3 3 0 0 1 3.6 2.8z" fill="url(#fl90_note_grad)"/></svg>';
       card.appendChild(placeholder);
 
-      // Request host bridge to resolve remote streaming cover into CSP-allowed dataUrl
+      // Defer remote cover request until thumbnail card nears viewport
       if (rawCover && (rawCover.startsWith('http://') || rawCover.startsWith('https://'))) {
-        sendModBridge('furinaplayer:powerpoint:requestCover', {
-          trackId,
-          queueId,
-          url: rawCover,
-          isThumb: true
-        });
+        if (observer) {
+          wrap.dataset.pendingRemoteCover = rawCover;
+          observer.observe(wrap);
+        } else {
+          sendModBridge('furinaplayer:powerpoint:requestCover', {
+            trackId,
+            queueId,
+            url: rawCover,
+            isThumb: true
+          });
+        }
       }
     }
 
@@ -5471,8 +5666,6 @@
           if (msg.queue && Array.isArray(msg.queue.items) && msg.queue.items.length > 0) {
             if (msg.queue.currentQueueId) state.queue.currentQueueId = msg.queue.currentQueueId;
             updateQueueList(msg.queue.items, false);
-          } else if (!state.queue.items || state.queue.items.length <= 1) {
-            requestFullQueue();
           }
           if (msg.currentTrack) updateTrackMetadata(msg.currentTrack);
           break;
@@ -5509,7 +5702,7 @@
           if (msg.coverDataUrl) {
             applyCoverArt(msg.coverDataUrl, msg.trackId || null);
             if (msg.trackId) {
-              queueCoverCache.set(msg.trackId, msg.coverDataUrl);
+              setQueueCoverCache(msg.trackId, msg.coverDataUrl);
               updateThumbnailCardCover(msg.trackId, null, null, msg.coverDataUrl);
             }
           }
@@ -5517,9 +5710,8 @@
 
         case 'furinaplayer:powerpoint:queueCoverItem':
           if (msg.coverDataUrl) {
-            if (msg.trackId) queueCoverCache.set(msg.trackId, msg.coverDataUrl);
-            if (msg.queueId) queueCoverCache.set(msg.queueId, msg.coverDataUrl);
-            if (msg.rawUrl) queueCoverCache.set(msg.rawUrl, msg.coverDataUrl);
+            if (msg.trackId) setQueueCoverCache(msg.trackId, msg.coverDataUrl);
+            else if (msg.queueId) setQueueCoverCache(msg.queueId, msg.coverDataUrl);
             updateThumbnailCardCover(msg.trackId, msg.queueId, msg.rawUrl, msg.coverDataUrl);
           }
           break;
@@ -5699,19 +5891,10 @@
   let hostSystemFontsLoaded = false;
 
   function initSystemFonts() {
-    const detected = detectInstalledSystemFonts();
-    if (detected && detected.length > 0 && !hostSystemFontsLoaded) {
-      populateFontSelector(detected);
+    if (!hostSystemFontsLoaded) {
+      populateFontSelector(['PingFang SC', 'Hiragino Sans GB', 'SF Pro Text', 'Helvetica Neue', 'Arial', 'Georgia']);
     }
     sendModBridge('furinaplayer:powerpoint:getSystemFonts');
-    if (typeof window.queryLocalFonts === 'function') {
-      window.queryLocalFonts().then(fonts => {
-        if (hostSystemFontsLoaded) return;
-        const set = new Set(detected);
-        fonts.forEach(f => { if (f.family) set.add(f.family); });
-        populateFontSelector(Array.from(set).sort());
-      }).catch(() => {});
-    }
   }
 
   function populateFontSelector(fonts) {
@@ -5792,7 +5975,6 @@
     // 1. Synchronous Cache Restore
     loadAndApplyPresetSettings();
     loadAndApplyLyricsFontSettings();
-    if (typeof renderStyleGallery === 'function') renderStyleGallery();
     if (typeof updateFurinaPlayerPresetBadge === 'function') updateFurinaPlayerPresetBadge();
 
     // 2. Workshop Native Host Persistent Storage

@@ -2,12 +2,13 @@ import SwiftUI
 import CoreImage
 
 struct NowPlayingView: View {
+    private static let sharedCIContext = CIContext(options: [.cacheIntermediates: false])
+
     @ObservedObject var vm: PlayerViewModel
     @State private var showTranslation: Bool = true
-    @State private var isHoveringSeek: Bool = false
-    @State private var dragSeekSeconds: Double = 0
     @State private var blurredBackdrop: NSImage? = nil
     @State private var blurredTrackId: String = ""
+    @State private var hoveredLyricIndex: Int? = nil
 
     private var displayTrack: TrackItem? {
         vm.currentTrack ?? vm.tracks.first
@@ -20,11 +21,7 @@ struct NowPlayingView: View {
     }
 
     private var displayLyrics: [LyricLineItem] {
-        if !vm.currentLyrics.isEmpty { return vm.currentLyrics }
-        if vm.currentTrack == nil, let first = vm.tracks.first {
-            return LyricParser.loadSidecarLyrics(for: first.fileURL)
-        }
-        return []
+        vm.currentLyrics
     }
 
     var body: some View {
@@ -33,19 +30,30 @@ struct NowPlayingView: View {
             case .liquidGlass:
                 appleMusicView
             case .auditionDaw, .pptSlide:
-                NowPlayingWebHostView(vm: vm, mode: vm.nowPlayingLayout)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay(alignment: .topTrailing) {
-                        floatingWebThemeSwitcher
-                            .padding(.top, 7)
-                            .padding(.trailing, 14)
-                    }
+                ZStack(alignment: .topTrailing) {
+                    NowPlayingWebHostView(vm: vm, mode: vm.nowPlayingLayout)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    floatingWebThemeSwitcher
+                        .padding(.top, 5)
+                        .padding(.trailing, 244)
+                }
+                .ignoresSafeArea(.container, edges: .top)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             if let t = displayTrack {
                 vm.preloadArtwork(for: t)
+                vm.ensureLyricsLoadedIfNeeded(for: t)
+            }
+            refreshBlurredBackdropIfNeeded()
+        }
+        .onChange(of: displayTrack?.id) { _ in
+            if let t = displayTrack {
+                vm.preloadArtwork(for: t)
+                vm.ensureLyricsLoadedIfNeeded(for: t)
             }
             refreshBlurredBackdropIfNeeded()
         }
@@ -65,13 +73,15 @@ struct NowPlayingView: View {
         blurredTrackId = tid
         DispatchQueue.global(qos: .userInitiated).async {
             let smallSize = NSSize(width: 180, height: 180)
-            let small = NSImage(size: smallSize)
-            small.lockFocus()
-            NSGraphicsContext.current?.imageInterpolation = .medium
-            art.draw(in: NSRect(origin: .zero, size: smallSize), from: NSRect(origin: .zero, size: art.size), operation: .copy, fraction: 1.0)
-            small.unlockFocus()
-            guard let tiff = small.tiffRepresentation,
-                  let ciInput = CIImage(data: tiff) else { return }
+            guard let srcCG = art.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            let rawCI = CIImage(cgImage: srcCG)
+            let extentIn = rawCI.extent
+            guard extentIn.width > 0 && extentIn.height > 0 else { return }
+            let scaleX = smallSize.width / extentIn.width
+            let scaleY = smallSize.height / extentIn.height
+            let ciInput = rawCI
+                .transformed(by: CGAffineTransform(translationX: -extentIn.origin.x, y: -extentIn.origin.y))
+                .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
 
             let clamped = ciInput.clampedToExtent()
             guard let blur = CIFilter(name: "CIGaussianBlur") else { return }
@@ -83,9 +93,8 @@ struct NowPlayingView: View {
             sat.setValue(-0.08, forKey: kCIInputBrightnessKey)
 
             let extent = CGRect(x: 0, y: 0, width: smallSize.width, height: smallSize.height)
-            let ctx = CIContext(options: nil)
             guard let out = sat.outputImage?.cropped(to: extent),
-                  let cgImg = ctx.createCGImage(out, from: extent) else { return }
+                  let cgImg = Self.sharedCIContext.createCGImage(out, from: extent) else { return }
             let finalImg = NSImage(cgImage: cgImg, size: smallSize)
             DispatchQueue.main.async {
                 if self.blurredTrackId == tid {
@@ -107,19 +116,19 @@ struct NowPlayingView: View {
             Button {
                 vm.nowPlayingLayout = .auditionDaw
             } label: {
-                Label("Audition DAW 模式", systemImage: vm.nowPlayingLayout == .auditionDaw ? "checkmark" : "waveform")
+                Label(Loc.t("Audition DAW 模式", "Audition DAW Mode"), systemImage: vm.nowPlayingLayout == .auditionDaw ? "checkmark" : "waveform")
             }
             Button {
                 vm.nowPlayingLayout = .pptSlide
             } label: {
-                Label("PowerPoint 演示模式", systemImage: vm.nowPlayingLayout == .pptSlide ? "checkmark" : "play.rectangle")
+                Label(Loc.t("PowerPoint 演示模式", "PowerPoint Mode"), systemImage: vm.nowPlayingLayout == .pptSlide ? "checkmark" : "play.rectangle")
             }
         } label: {
             HStack(spacing: 6) {
                 Circle()
                     .fill(vm.nowPlayingLayout == .auditionDaw ? Color(red: 0.0, green: 0.90, blue: 1.0) : Color(red: 0.92, green: 0.36, blue: 0.18))
                     .frame(width: 7, height: 7)
-                Text(vm.nowPlayingLayout == .auditionDaw ? "Audition DAW 模式" : "PowerPoint 演示模式")
+                Text(vm.nowPlayingLayout == .auditionDaw ? Loc.t("Audition DAW 模式", "Audition DAW Mode") : Loc.t("PowerPoint 演示模式", "PowerPoint Mode"))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.white)
                 Image(systemName: "chevron.down")
@@ -144,44 +153,9 @@ struct NowPlayingView: View {
             let coverSize: CGFloat = min(380, max(240, min(geo.size.width * 0.25, geo.size.height * 0.44)))
 
             ZStack {
-                // Animated ambient fluid mesh backdrop + richly blurred scaled album art (Apple Music style)
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.14, green: 0.10, blue: 0.28),
-                        Color(red: 0.28, green: 0.11, blue: 0.32),
-                        Color(red: 0.08, green: 0.09, blue: 0.18)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .ignoresSafeArea()
-
-                MetalFluidMeshView()
-                    .opacity(0.78)
-                    .ignoresSafeArea()
-
-                if let bgImg = blurredBackdrop ?? displayArtwork {
-                    Image(nsImage: bgImg)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width * 1.15, height: geo.size.height * 1.15)
-                        .opacity(blurredBackdrop != nil ? 0.78 : 0.35)
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                }
-
-                // Subtle contrast vignette for lyric legibility
-                LinearGradient(
-                    colors: [Color.black.opacity(0.16), Color.black.opacity(0.28)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-
                 VStack(spacing: 0) {
-                    // Minimal Apple Music top bar w/ theme switcher
-                    HStack {
+                    // Minimal Apple Music top bar w/ theme switcher aligned cleanly beside floating utility controls
+                    HStack(spacing: 12) {
                         HStack(spacing: 8) {
                             Image(systemName: "applelogo")
                                 .font(.system(size: 13, weight: .semibold))
@@ -189,6 +163,7 @@ struct NowPlayingView: View {
                             Text(Loc.t("Apple Music 歌词", "Apple Music Lyrics"))
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(.white.opacity(0.88))
+                                .lineLimit(1)
                         }
                         Spacer()
                         Picker("", selection: $vm.nowPlayingLayout) {
@@ -197,11 +172,13 @@ struct NowPlayingView: View {
                             Text("PowerPoint").tag(NowPlayingLayoutMode.pptSlide)
                         }
                         .pickerStyle(.segmented)
-                        .frame(width: 310)
+                        .frame(width: 296)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, 26)
-                    .padding(.top, 14)
-                    .padding(.bottom, 8)
+                    .padding(.leading, 26)
+                    .padding(.trailing, 258)
+                    .padding(.top, 9)
+                    .padding(.bottom, 6)
 
                     // Main Two-Column Apple Music Layout (Matches Screenshot 1)
                     HStack(spacing: isCompact ? 32 : 72) {
@@ -290,47 +267,26 @@ struct NowPlayingView: View {
                             .frame(width: coverSize)
 
                             // Progress Slider + Clocks
-                            let totalDur = max(vm.duration > 0 ? vm.duration : (displayTrack?.durationSeconds ?? 0), 1.0)
-                            VStack(spacing: 5) {
-                                Slider(
-                                    value: Binding(
-                                        get: { isHoveringSeek ? dragSeekSeconds : vm.currentTime },
-                                        set: { newVal in
-                                            isHoveringSeek = true
-                                            dragSeekSeconds = newVal
-                                        }
-                                    ),
-                                    in: 0...totalDur,
-                                    onEditingChanged: { editing in
-                                        if !editing {
-                                            vm.commitSeek(to: dragSeekSeconds)
-                                            isHoveringSeek = false
-                                        }
-                                    }
-                                )
-                                .tint(.white.opacity(0.92))
-                                .controlSize(.small)
-
-                                HStack {
-                                    Text(formatClock(isHoveringSeek ? dragSeekSeconds : vm.currentTime))
-                                    Spacer()
-                                    Text(formatClock(vm.duration > 0 ? vm.duration : (displayTrack?.durationSeconds ?? 0)))
-                                }
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.62))
-                            }
+                            AppleMusicSeekBarView(
+                                clock: vm.clockState,
+                                fallbackDuration: displayTrack?.durationSeconds ?? 0,
+                                onCommitSeek: { sec in vm.commitSeek(to: sec) }
+                            )
                             .frame(width: coverSize)
 
                             // Apple Music Transport Controls
                             HStack(spacing: 24) {
                                 Button {
-                                    vm.isShuffleEnabled.toggle()
+                                    vm.cyclePlaybackMode()
                                 } label: {
-                                    Image(systemName: "shuffle")
+                                    Image(systemName: vm.playbackMode.sfSymbol)
                                         .font(.system(size: 15, weight: .semibold))
-                                        .foregroundColor(vm.isShuffleEnabled ? .white : .white.opacity(0.55))
+                                        .foregroundColor(vm.playbackMode == .sequential ? .white.opacity(0.65) : .white)
+                                        .frame(width: 28, height: 28)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .help(vm.playbackMode.localizedTitle)
 
                                 Button {
                                     vm.playPrevious()
@@ -365,23 +321,14 @@ struct NowPlayingView: View {
                                         .foregroundColor(.white.opacity(0.92))
                                 }
                                 .buttonStyle(.plain)
-
-                                Button {
-                                    vm.isRepeatEnabled.toggle()
-                                } label: {
-                                    Image(systemName: "repeat")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundColor(vm.isRepeatEnabled ? .white : .white.opacity(0.55))
-                                }
-                                .buttonStyle(.plain)
                             }
                             .frame(width: coverSize, alignment: .center)
 
                             // Volume Bar
                             HStack(spacing: 10) {
-                                Image(systemName: "speaker.fill")
+                                Image(systemName: vm.settings.volumeLocked ? "lock.fill" : "speaker.fill")
                                     .font(.system(size: 11))
-                                    .foregroundColor(.white.opacity(0.65))
+                                    .foregroundColor(vm.settings.volumeLocked ? .orange : .white.opacity(0.65))
                                 Slider(
                                     value: Binding(
                                         get: { Double(vm.settings.volume) },
@@ -391,6 +338,7 @@ struct NowPlayingView: View {
                                 )
                                 .tint(.white.opacity(0.85))
                                 .controlSize(.mini)
+                                .disabled(vm.settings.volumeLocked)
                                 Image(systemName: "speaker.wave.3.fill")
                                     .font(.system(size: 11))
                                     .foregroundColor(.white.opacity(0.65))
@@ -407,6 +355,45 @@ struct NowPlayingView: View {
                     .padding(.horizontal, 48)
                     .padding(.bottom, 26)
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .background {
+                ZStack {
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.14, green: 0.10, blue: 0.28),
+                            Color(red: 0.28, green: 0.11, blue: 0.32),
+                            Color(red: 0.08, green: 0.09, blue: 0.18)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+
+                    MetalFluidMeshView()
+                        .opacity(0.78)
+
+                    if let bgImg = blurredBackdrop ?? displayArtwork {
+                        GeometryReader { bgGeo in
+                            Image(nsImage: bgImg)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: bgGeo.size.width, height: bgGeo.size.height)
+                                .clipped()
+                        }
+                        .opacity(blurredBackdrop != nil ? 0.78 : 0.35)
+                        .allowsHitTesting(false)
+                    }
+
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.16), Color.black.opacity(0.28)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .allowsHitTesting(false)
+                }
+                .ignoresSafeArea(.container, edges: .top)
+                .clipped()
             }
         }
     }
@@ -415,72 +402,148 @@ struct NowPlayingView: View {
     private func appleMusicLyricsColumn(height: CGFloat) -> some View {
         let lines = displayLyrics
         if lines.isEmpty {
-            VStack(spacing: 18) {
-                SpectrumVisualizerView(bins: vm.spectrumBins)
-                    .frame(height: 110)
-                    .padding(16)
-                    .background(Color.white.opacity(0.06))
-                    .cornerRadius(16)
-                Text(Loc.t("纯音乐或未检测到内嵌歌词", "Instrumental or no synced lyrics found"))
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.58))
+            VStack(alignment: .leading, spacing: 10) {
+                Image(systemName: "quote.opening")
+                    .font(.system(size: 32, weight: .bold))
+                    .foregroundColor(.white.opacity(0.45))
+                Text(Loc.t("暂无同步歌词", "Lyrics Not Available"))
+                    .font(.system(size: 30, weight: .bold))
+                    .foregroundColor(.white.opacity(0.62))
+                Text(Loc.t("纯音乐或当前音频未包含时间轴歌词", "Instrumental track or no synced lyrics found"))
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(.white.opacity(0.42))
             }
-            .padding(.horizontal, 24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 28)
         } else {
-            let activeIdx = vm.activeLyricIndex ?? 0
+            let hasTiming = lines.contains { $0.timeSeconds > 0.05 }
+            let activeIdx = hasTiming ? (vm.activeLyricIndex ?? 0) : 0
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .center, spacing: 26) {
-                        Spacer().frame(height: max(60, height * 0.16))
+                    LazyVStack(alignment: .leading, spacing: 26) {
+                        Spacer().frame(height: max(120, height * 0.28))
                         ForEach(Array(lines.enumerated()), id: \.element.id) { idx, line in
-                            let isActive = idx == activeIdx
+                            let isActive = hasTiming && (idx == activeIdx)
+                            let isHovered = hoveredLyricIndex == idx
                             let dist = abs(idx - activeIdx)
-                            let opacity = isActive ? 1.0 : max(0.30, 0.56 - Double(dist) * 0.055)
-                            let blurRadius: CGFloat = isActive ? 0.0 : min(1.8, CGFloat(max(0, dist - 1)) * 0.35)
+                            let baseOpacity: Double = {
+                                if !hasTiming { return 0.88 }
+                                switch dist {
+                                case 0: return 1.0
+                                case 1: return 0.50
+                                case 2: return 0.28
+                                case 3: return 0.16
+                                default: return 0.09
+                                }
+                            }()
+                            let opacity = isHovered ? max(0.82, baseOpacity) : baseOpacity
 
                             Button {
+                                guard hasTiming else { return }
                                 if vm.currentTrack == nil, let t = displayTrack {
                                     vm.playTrack(t)
                                 }
                                 vm.commitSeek(to: line.timeSeconds)
                             } label: {
-                                VStack(alignment: .center, spacing: 6) {
+                                VStack(alignment: .leading, spacing: 7) {
                                     Text(line.text)
-                                        .font(.system(size: isActive ? 34 : 28, weight: .heavy, design: .rounded))
+                                        .font(.system(size: isActive ? 34 : 30, weight: isActive ? .bold : .semibold))
                                         .foregroundColor(.white.opacity(opacity))
-                                        .multilineTextAlignment(.center)
-                                        .scaleEffect(isActive ? 1.03 : 0.96)
-                                        .blur(radius: blurRadius)
-                                        .shadow(color: isActive ? .white.opacity(0.22) : .clear, radius: 10)
+                                        .multilineTextAlignment(.leading)
+                                        .scaleEffect(isActive ? 1.04 : 1.0, anchor: .leading)
+                                        .shadow(color: isActive ? .white.opacity(0.24) : .clear, radius: 12)
 
                                     if showTranslation, let tr = line.translation, !tr.isEmpty {
                                         Text(tr)
-                                            .font(.system(size: isActive ? 18 : 15, weight: .semibold, design: .rounded))
-                                            .foregroundColor(.white.opacity(isActive ? 0.85 : opacity * 0.8))
-                                            .multilineTextAlignment(.center)
+                                            .font(.system(size: isActive ? 19 : 16.5, weight: .semibold))
+                                            .foregroundColor(.white.opacity(isActive ? 0.84 : opacity * 0.78))
+                                            .multilineTextAlignment(.leading)
                                     }
                                 }
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .fill(isHovered ? Color.white.opacity(0.08) : Color.clear)
+                                )
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .animation(.easeOut(duration: 0.25), value: isActive)
+                            .onHover { over in
+                                hoveredLyricIndex = over ? idx : (hoveredLyricIndex == idx ? nil : hoveredLyricIndex)
+                            }
+                            .animation(.spring(response: 0.45, dampingFraction: 0.84), value: activeIdx)
                             .id(idx)
                         }
-                        Spacer().frame(height: max(80, height * 0.22))
+                        Spacer().frame(height: max(180, height * 0.44))
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 18)
                 }
                 .transparentScrollBackground()
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black, location: 0.11),
+                            .init(color: .black, location: 0.82),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
                 .onChange(of: vm.activeLyricIndex) { newIdx in
                     if let i = newIdx {
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            proxy.scrollTo(i, anchor: .center)
+                        withAnimation(.spring(response: 0.58, dampingFraction: 0.84)) {
+                            proxy.scrollTo(i, anchor: UnitPoint(x: 0.5, y: 0.36))
                         }
                     }
                 }
             }
+        }
+    }
+
+}
+
+private struct AppleMusicSeekBarView: View {
+    @ObservedObject var clock: PlaybackClockState
+    let fallbackDuration: Double
+    let onCommitSeek: (Double) -> Void
+
+    @State private var isHoveringSeek: Bool = false
+    @State private var dragSeekSeconds: Double = 0
+
+    var body: some View {
+        let resolvedDur = clock.duration > 0 ? clock.duration : fallbackDuration
+        let totalDur = max(resolvedDur, 1.0)
+        VStack(spacing: 5) {
+            Slider(
+                value: Binding(
+                    get: { isHoveringSeek ? dragSeekSeconds : clock.currentTime },
+                    set: { newVal in
+                        isHoveringSeek = true
+                        dragSeekSeconds = newVal
+                    }
+                ),
+                in: 0...totalDur,
+                onEditingChanged: { editing in
+                    if !editing {
+                        onCommitSeek(dragSeekSeconds)
+                        isHoveringSeek = false
+                    }
+                }
+            )
+            .tint(.white.opacity(0.92))
+            .controlSize(.small)
+
+            HStack {
+                Text(formatClock(isHoveringSeek ? dragSeekSeconds : clock.currentTime))
+                Spacer()
+                Text(formatClock(resolvedDur))
+            }
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundColor(.white.opacity(0.62))
         }
     }
 

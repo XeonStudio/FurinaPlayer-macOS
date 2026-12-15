@@ -1088,13 +1088,13 @@ body.tone-dark .thumb-slide-overlay {
   backface-visibility: hidden;
 }
 
-/* Slide Background Cover & Customizable Gaussian Blur + Overlay */
+/* Slide Background Cover & Pre-blurred Backdrop + Overlay */
 .slide-bg-cover {
   position: absolute;
   inset: 0;
   background-size: cover;
   background-position: center;
-  filter: blur(var(--slide-blur, 16px));
+  filter: none;
   transform: scale(1.08) translateZ(0);
   backface-visibility: hidden;
   pointer-events: none;
@@ -1724,7 +1724,7 @@ body.tone-dark .floating-vu-meter {
   opacity: 0.90;
 }
 .ppt-slide.layout-applemusic .slide-bg-cover {
-  filter: blur(42px) saturate(1.85) brightness(0.62);
+  filter: saturate(1.45) brightness(0.72);
   opacity: 1;
 }
 
@@ -3446,12 +3446,11 @@ body.slideshow-mode.hud-pinned .slideshow-hud {
 }
 
 #ppt-slide[data-furinaplayer-bg="coverFrost"] .slide-bg-cover {
-  filter: blur(36px) saturate(1.18);
+  filter: saturate(1.15);
   opacity: 0.9;
 }
 #ppt-slide[data-furinaplayer-bg="coverFrost"] .slide-bg-overlay {
-  background: rgba(255, 255, 255, 0.16);
-  backdrop-filter: blur(20px);
+  background: rgba(255, 255, 255, 0.18);
 }
 
 #ppt-slide[data-furinaplayer-bg="coverHolo"] .slide-bg-overlay {
@@ -3466,7 +3465,7 @@ body.slideshow-mode.hud-pinned .slideshow-hud {
 }
 #ppt-slide[data-furinaplayer-bg="coverVinyl"] .slide-bg-cover {
   opacity: 0.34;
-  filter: blur(22px) contrast(1.18);
+  filter: contrast(1.14);
 }
 
 #ppt-slide[data-furinaplayer-bg="coverNeon"] {
@@ -3492,8 +3491,8 @@ body.slideshow-mode.hud-pinned .slideshow-hud {
 }
 
 @keyframes furinaPlayerFlowPulse {
-  0% { filter: hue-rotate(0deg); opacity: 0.85; }
-  100% { filter: hue-rotate(28deg); opacity: 1; }
+  0% { opacity: 0.82; }
+  100% { opacity: 1; }
 }
 
 /* --- FurinaPlayer 22 Lyrics Page Styles (data-furinaplayer-style) --- */

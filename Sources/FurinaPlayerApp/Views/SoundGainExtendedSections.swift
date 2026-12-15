@@ -7,29 +7,29 @@ extension SoundGainProcessingView {
     // MARK: - 1. Sound Effects (22 ECHO Presets)
 
     static let soundEffectNames: [(Int32, String, String)] = [
-        (0, "关闭 (直通)", "Off"),
-        (1, "清晰人声", "Clear Vocals"),
+        (0, "关闭 (直通)", "Flat / Bypass"),
+        (1, "清晰人声", "Vocal Clarity"),
         (2, "深沉低音", "Deep Bass"),
-        (3, "温暖柔和", "Warm"),
-        (4, "宽阔声场", "Wide"),
+        (3, "温暖柔和", "Warm & Smooth"),
+        (4, "宽阔声场", "Wide Stage"),
         (5, "LiveHouse 现场", "LiveHouse"),
         (6, "音乐厅", "Concert Hall"),
-        (7, "磁带质感", "Tape"),
-        (8, "夜间舒适", "Night"),
-        (9, "耳机自然声场", "Headphones"),
+        (7, "磁带质感", "Tape Saturation"),
+        (8, "夜间舒适", "Late Night"),
+        (9, "耳机自然声场", "Natural Headphone"),
         (10, "短回声", "Short Echo"),
-        (11, "电子管质感", "Tube"),
-        (12, "黑胶质感", "Vinyl"),
-        (13, "左右流动", "Auto Pan"),
-        (14, "齿音柔化", "Soft Sibilance"),
-        (15, "颤音律动", "Tremolo"),
-        (16, "相位扫频", "Phaser"),
-        (17, "鼓点塑形", "Transient Punch"),
-        (18, "镶边扫频", "Flanger"),
+        (11, "电子管质感", "Tube Warmth"),
+        (12, "黑胶质感", "Vinyl Texture"),
+        (13, "左右流动", "Stereo Flow"),
+        (14, "齿音柔化", "De-Ess Smooth"),
+        (15, "颤音律动", "Tremolo Groove"),
+        (16, "相位扫频", "Phaser Sweep"),
+        (17, "鼓点塑形", "Drum Punch"),
+        (18, "镶边扫频", "Flanger Sweep"),
         (19, "电话音色", "Telephone"),
         (20, "复古数字", "Retro Digital"),
-        (21, "自动哇音", "Auto Wah"),
-        (22, "金属调制", "Ring Mod")
+        (21, "自动哇音", "Auto-Wah"),
+        (22, "金属调制", "Metallic Mod")
     ]
 
     var soundEffectsSection: some View {
@@ -141,7 +141,7 @@ extension SoundGainProcessingView {
                             .foregroundColor(.secondary)
                         Text(String(format: "%.1f kHz", Double(outHz) / 1000.0))
                             .font(.system(size: 17, weight: .bold, design: .monospaced))
-                            .foregroundColor(vm.srcActive ? Color(red: 0.35, green: 0.85, blue: 1.0) : .white)
+                            .foregroundColor(vm.srcActive ? (vm.isLightAppearance ? .accentColor : Color(red: 0.35, green: 0.85, blue: 1.0)) : .primary)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                         Text(String(format: "×%.2g", ratio))
@@ -198,7 +198,7 @@ extension SoundGainProcessingView {
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(.secondary)
                         Spacer()
-                        Text(vm.srcIsMinPhase ? "Minimum phase" : "Linear phase")
+                        Text(vm.srcIsMinPhase ? Loc.t("最小相位", "Minimum Phase") : Loc.t("线性相位", "Linear Phase"))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(Color(red: 0.4, green: 0.85, blue: 1.0))
                     }
@@ -228,7 +228,7 @@ extension SoundGainProcessingView {
                 metricBox(title: Loc.t("阻带抑制", "Stopband Atten"), value: String(format: "%.1f dB", vm.srcStopAttenDb))
                 metricBox(title: Loc.t("通带纹波", "Passband Ripple"), value: String(format: "%.4f dB", vm.srcPassRippleDb))
                 metricBox(title: Loc.t("群延迟", "Group Delay"), value: String(format: "%.2f ms", vm.srcGroupDelayMs))
-                metricBox(title: Loc.t("级联抽头", "Stage Taps"), value: "\(vm.srcAnalyzedTaps) taps")
+                metricBox(title: Loc.t("级联抽头", "Stage Taps"), value: Loc.t("\(vm.srcAnalyzedTaps) 抽头", "\(vm.srcAnalyzedTaps) taps"))
             }
 
             // Filter Profile selectors & Quality/Dither
@@ -247,7 +247,7 @@ extension SoundGainProcessingView {
                         .labelsHidden()
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(Loc.t("Nx 倍频级滤波器 (>=50kHz)", "Nx Cascade Filter")).font(.system(size: 11)).foregroundColor(.secondary)
+                        Text(Loc.t("Nx 倍频级滤波器 (>=50kHz)", "Nx Cascade Filter (>=50kHz)")).font(.system(size: 11)).foregroundColor(.secondary)
                         Picker("", selection: Binding(
                             get: { vm.settings.dsp.srcFilterNxIndex },
                             set: { vm.settings.dsp.srcFilterNxIndex = $0; vm.saveAndSyncDsp() }
@@ -261,7 +261,7 @@ extension SoundGainProcessingView {
                 }
 
                 if let prof = activeProf {
-                    Text(prof.description)
+                    Text(Self.localizedSrcDescription(for: prof))
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 }
@@ -273,9 +273,9 @@ extension SoundGainProcessingView {
                             get: { vm.settings.dsp.srcQuality },
                             set: { vm.settings.dsp.srcQuality = $0; vm.saveAndSyncDsp() }
                         )) {
-                            Text("Transparent").tag(Int32(0))
-                            Text("Balanced").tag(Int32(1))
-                            Text("Low Latency").tag(Int32(2))
+                            Text(Loc.t("透明", "Transparent")).tag(Int32(0))
+                            Text(Loc.t("均衡", "Balanced")).tag(Int32(1))
+                            Text(Loc.t("低延迟", "Low Latency")).tag(Int32(2))
                         }
                         .pickerStyle(.segmented)
                     }
@@ -285,7 +285,7 @@ extension SoundGainProcessingView {
                             get: { vm.settings.dsp.srcDitherMode },
                             set: { vm.settings.dsp.srcDitherMode = $0; vm.saveAndSyncDsp() }
                         )) {
-                            Text("Off").tag(Int32(0))
+                            Text(Loc.t("关闭", "Off")).tag(Int32(0))
                             Text("TPDF").tag(Int32(1))
                             Text("HP").tag(Int32(2))
                             Text("NS-5").tag(Int32(3))
@@ -329,7 +329,7 @@ extension SoundGainProcessingView {
             // NTF Response Graph + Guard Telemetry
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(Loc.t("NOISE TRANSFER FUNCTION (20 Hz .. fs/2)", "NOISE TRANSFER FUNCTION (20 Hz .. fs/2)"))
+                    Text(Loc.t("噪声整形传递函数 (20 Hz .. fs/2)", "NOISE TRANSFER FUNCTION (20 Hz .. fs/2)"))
                         .font(.system(size: 10.5, weight: .bold))
                         .foregroundColor(.secondary)
                     Spacer()
@@ -420,14 +420,14 @@ extension SoundGainProcessingView {
                                 vm.saveAndSyncDsp()
                             }
                         )) {
-                            Text("NTF3 Safe (3阶)").tag(Int32(0))
-                            Text("NTF6 HiFi (6阶)").tag(Int32(1))
-                            Text("NTF7 Reference (7阶)").tag(Int32(2))
-                            Text("NTF8 Insane (8阶)").tag(Int32(3))
-                            Text("Adaptive (包络自适应)").tag(Int32(4))
+                            Text(Loc.t("NTF3 Safe (3阶)", "NTF3 Safe (3rd Order)")).tag(Int32(0))
+                            Text(Loc.t("NTF6 HiFi (6阶)", "NTF6 HiFi (6th Order)")).tag(Int32(1))
+                            Text(Loc.t("NTF7 Reference (7阶)", "NTF7 Reference (7th Order)")).tag(Int32(2))
+                            Text(Loc.t("NTF8 Insane (8阶)", "NTF8 Insane (8th Order)")).tag(Int32(3))
+                            Text(Loc.t("Adaptive (包络自适应)", "Adaptive (Envelope)")).tag(Int32(4))
                             Text("Adaptive Light").tag(Int32(5))
                             Text("Adaptive Super").tag(Int32(6))
-                            Text("Reference EC (扩展补偿)").tag(Int32(7))
+                            Text(Loc.t("Reference EC (扩展补偿)", "Reference EC (Extended)")).tag(Int32(7))
                         }
                         .labelsHidden()
                     }
@@ -437,11 +437,11 @@ extension SoundGainProcessingView {
                             get: { vm.settings.dsp.sdmSoundProfile },
                             set: { vm.settings.dsp.sdmSoundProfile = $0; vm.saveAndSyncDsp() }
                         )) {
-                            Text("Linear (线性相位)").tag(Int32(0))
-                            Text("Transient (最小相位)").tag(Int32(1))
+                            Text(Loc.t("Linear (线性相位)", "Linear (Linear Phase)")).tag(Int32(0))
+                            Text(Loc.t("Transient (最小相位)", "Transient (Minimum Phase)")).tag(Int32(1))
                             Text("Smooth (Apodizing)").tag(Int32(2))
-                            Text("Warm Vintage (模拟谐波)").tag(Int32(3))
-                            Text("Analog Direct (低延迟)").tag(Int32(4))
+                            Text(Loc.t("Warm Vintage (模拟谐波)", "Warm Vintage (Harmonic)")).tag(Int32(3))
+                            Text(Loc.t("Analog Direct (低延迟)", "Analog Direct (Low Latency)")).tag(Int32(4))
                         }
                         .labelsHidden()
                     }
@@ -479,8 +479,10 @@ extension SoundGainProcessingView {
 
                 Spacer()
 
-                Button(Loc.t("导入脉冲响应 (WAV / AIFF)", "Load Room IR (.wav)")) {
+                Button(Loc.t("导入脉冲响应 (WAV / AIFF)", "Load Room IR (WAV / AIFF)")) {
                     let panel = NSOpenPanel()
+                    panel.title = Loc.t("选择房间脉冲响应文件", "Select Room Impulse Response")
+                    panel.prompt = Loc.t("导入", "Import")
                     panel.allowedContentTypes = [.wav, .aiff, .audio]
                     if panel.runModal() == .OK, let url = panel.url {
                         vm.loadRoomIR(from: url)
@@ -505,7 +507,7 @@ extension SoundGainProcessingView {
                 HStack {
                     Image(systemName: "waveform.path.ecg")
                         .foregroundColor(.green)
-                    Text("\(vm.settings.dsp.roomIrName) • \(vm.roomIrTaps) taps (vDSP FIR Convolution)")
+                    Text(Loc.t("\(vm.settings.dsp.roomIrName) • \(vm.roomIrTaps) 抽头 (vDSP FIR 卷积)", "\(vm.settings.dsp.roomIrName) • \(vm.roomIrTaps) taps (vDSP FIR Convolution)"))
                         .font(.system(size: 12, weight: .medium))
                     Spacer()
                     Toggle(Loc.t("启用卷积", "Enable IR"), isOn: Binding(
@@ -527,8 +529,8 @@ extension SoundGainProcessingView {
 
             VStack(alignment: .leading, spacing: 10) {
                 sliderRow(title: Loc.t("总电平微调 (Room Trim)", "Room Trim"), valueText: String(format: "%+.1f dB", vm.settings.dsp.roomTrimDb), value: Binding(get: { Double(vm.settings.dsp.roomTrimDb) }, set: { vm.settings.dsp.roomTrimDb = Float($0); vm.saveAndSyncDsp() }), range: -12...6)
-                sliderRow(title: Loc.t("低频房间目标倾斜 (<120Hz)", "Low Tilt"), valueText: String(format: "%+.1f dB", vm.settings.dsp.roomLowTiltDb), value: Binding(get: { Double(vm.settings.dsp.roomLowTiltDb) }, set: { vm.settings.dsp.roomLowTiltDb = Float($0); vm.saveAndSyncDsp() }), range: -12...12)
-                sliderRow(title: Loc.t("高频空气衰减斜率 (>6kHz)", "High Tilt"), valueText: String(format: "%+.1f dB", vm.settings.dsp.roomHighTiltDb), value: Binding(get: { Double(vm.settings.dsp.roomHighTiltDb) }, set: { vm.settings.dsp.roomHighTiltDb = Float($0); vm.saveAndSyncDsp() }), range: -12...12)
+                sliderRow(title: Loc.t("低频房间目标倾斜 (<120Hz)", "Low Tilt (<120Hz)"), valueText: String(format: "%+.1f dB", vm.settings.dsp.roomLowTiltDb), value: Binding(get: { Double(vm.settings.dsp.roomLowTiltDb) }, set: { vm.settings.dsp.roomLowTiltDb = Float($0); vm.saveAndSyncDsp() }), range: -12...12)
+                sliderRow(title: Loc.t("高频空气衰减斜率 (>6kHz)", "High Tilt (>6kHz)"), valueText: String(format: "%+.1f dB", vm.settings.dsp.roomHighTiltDb), value: Binding(get: { Double(vm.settings.dsp.roomHighTiltDb) }, set: { vm.settings.dsp.roomHighTiltDb = Float($0); vm.saveAndSyncDsp() }), range: -12...12)
             }
             .padding(14)
             .background(Color.white.opacity(0.05))
@@ -608,7 +610,7 @@ extension SoundGainProcessingView {
                 sliderRow(title: Loc.t("虚拟音箱摆位角度 (Azimuth)", "Speaker Azimuth"), valueText: String(format: "%.0f°", vm.settings.dsp.virtualStageAzimuth), value: Binding(get: { Double(vm.settings.dsp.virtualStageAzimuth) }, set: { vm.settings.dsp.virtualStageAzimuth = Float($0); vm.saveAndSyncDsp() }), range: 15...75)
                 sliderRow(title: Loc.t("早期空间反射 (Reflections)", "Early Reflections"), valueText: String(format: "%.0f%%", vm.settings.dsp.virtualStageReflection * 100), value: Binding(get: { Double(vm.settings.dsp.virtualStageReflection) }, set: { vm.settings.dsp.virtualStageReflection = Float($0); vm.saveAndSyncDsp() }), range: 0...1.0)
 
-                Toggle(Loc.t("启用耳廓 HRTF 空间补偿 (SADIE II 频响塑形)", "Enable Pinna HRTF Shaping"), isOn: Binding(
+                Toggle(Loc.t("启用耳廓 HRTF 空间补偿 (SADIE II 频响塑形)", "Enable Pinna HRTF Shaping (SADIE II)"), isOn: Binding(
                     get: { vm.settings.dsp.virtualStageHrtf },
                     set: { vm.settings.dsp.virtualStageHrtf = $0; vm.saveAndSyncDsp() }
                 ))
@@ -619,7 +621,7 @@ extension SoundGainProcessingView {
 
             // Quick speaker layout presets
             HStack(spacing: 10) {
-                Button(Loc.t("近场桌面 ±30°", "Nearfield 30°")) {
+                Button(Loc.t("近场桌面 ±30°", "Nearfield ±30°")) {
                     vm.settings.dsp.virtualStageEnabled = true
                     vm.settings.dsp.crossfeedEnabled = false
                     vm.settings.dsp.virtualStageAzimuth = 30
@@ -628,7 +630,7 @@ extension SoundGainProcessingView {
                     vm.saveAndSyncDsp()
                 }
                 .buttonStyle(.bordered)
-                Button(Loc.t("宽幕影院 ±55°", "Wide Cinema 55°")) {
+                Button(Loc.t("宽幕影院 ±55°", "Wide Cinema ±55°")) {
                     vm.settings.dsp.virtualStageEnabled = true
                     vm.settings.dsp.crossfeedEnabled = false
                     vm.settings.dsp.virtualStageAzimuth = 55
@@ -637,7 +639,7 @@ extension SoundGainProcessingView {
                     vm.saveAndSyncDsp()
                 }
                 .buttonStyle(.bordered)
-                Button(Loc.t("Studio 监听 ±22°", "Studio Monitor 22°")) {
+                Button(Loc.t("Studio 监听 ±22°", "Studio Monitor ±22°")) {
                     vm.settings.dsp.virtualStageEnabled = true
                     vm.settings.dsp.crossfeedEnabled = false
                     vm.settings.dsp.virtualStageAzimuth = 22
@@ -664,18 +666,18 @@ extension SoundGainProcessingView {
                     .toggleStyle(.switch)
                     Spacer()
                     HStack(spacing: 6) {
-                        stereoPresetBtn("Mono", width: 0.0, sideDb: -18.0)
-                        stereoPresetBtn("Narrow", width: 0.65, sideDb: -2.0)
-                        stereoPresetBtn("Neutral", width: 1.0, sideDb: 0.0)
-                        stereoPresetBtn("Wide", width: 1.4, sideDb: 2.0)
-                        stereoPresetBtn("Super", width: 1.85, sideDb: 4.0)
+                        stereoPresetBtn(Loc.t("单声道", "Mono"), width: 0.0, sideDb: -18.0)
+                        stereoPresetBtn(Loc.t("收窄", "Narrow"), width: 0.65, sideDb: -2.0)
+                        stereoPresetBtn(Loc.t("标准", "Neutral"), width: 1.0, sideDb: 0.0)
+                        stereoPresetBtn(Loc.t("加宽", "Wide"), width: 1.4, sideDb: 2.0)
+                        stereoPresetBtn(Loc.t("超宽", "Super"), width: 1.85, sideDb: 4.0)
                     }
                 }
 
                 sliderRow(title: Loc.t("声场宽度 (Stereo Width)", "Stereo Width"), valueText: String(format: "%.2fx", vm.settings.dsp.stereoWidth), value: Binding(get: { Double(vm.settings.dsp.stereoWidth) }, set: { vm.settings.dsp.stereoWidth = Float($0); vm.saveAndSyncDsp() }), range: 0...2.0)
                 sliderRow(title: Loc.t("中央信号增益 (Mid Gain)", "Center / Mid Gain"), valueText: String(format: "%+.1f dB", vm.settings.dsp.stereoCenterGainDb), value: Binding(get: { Double(vm.settings.dsp.stereoCenterGainDb) }, set: { vm.settings.dsp.stereoCenterGainDb = Float($0); vm.saveAndSyncDsp() }), range: -18...12)
                 sliderRow(title: Loc.t("两侧空间增益 (Side Gain)", "Side Gain"), valueText: String(format: "%+.1f dB", vm.settings.dsp.stereoSideGainDb), value: Binding(get: { Double(vm.settings.dsp.stereoSideGainDb) }, set: { vm.settings.dsp.stereoSideGainDb = Float($0); vm.saveAndSyncDsp() }), range: -18...12)
-                sliderRow(title: Loc.t("低频单声道收束 (Mono Bass)", "Mono Bass Cutoff"), valueText: vm.settings.dsp.stereoMonoBassHz < 20 ? "Off" : String(format: "%.0f Hz", vm.settings.dsp.stereoMonoBassHz), value: Binding(get: { Double(vm.settings.dsp.stereoMonoBassHz) }, set: { vm.settings.dsp.stereoMonoBassHz = Float($0); vm.saveAndSyncDsp() }), range: 0...250)
+                sliderRow(title: Loc.t("低频单声道收束 (Mono Bass)", "Mono Bass Cutoff"), valueText: vm.settings.dsp.stereoMonoBassHz < 20 ? Loc.t("关闭", "Off") : String(format: "%.0f Hz", vm.settings.dsp.stereoMonoBassHz), value: Binding(get: { Double(vm.settings.dsp.stereoMonoBassHz) }, set: { vm.settings.dsp.stereoMonoBassHz = Float($0); vm.saveAndSyncDsp() }), range: 0...250)
             }
             .padding(16)
             .background(Color.white.opacity(0.05))
@@ -784,6 +786,47 @@ extension SoundGainProcessingView {
             }
             Slider(value: value, in: range).controlSize(.small)
         }
+    }
+
+    static func localizedSrcDescription(for profile: SrcProfileItem) -> String {
+        let en: String
+        switch profile.code {
+        case "furinaplayer-gauss-long":
+            en = "High-order Gaussian linear-phase filter with deep stopband attenuation and zero pre-ringing coloration (recommended)."
+        case "furinaplayer-gauss-short":
+            en = "Lightweight Gaussian linear-phase filter with low group delay and smooth, warm presentation."
+        case "furinaplayer-gauss-xla":
+            en = "Ultra-long high-order Gaussian linear-phase filter for smooth high-frequency extension."
+        case "furinaplayer-hb":
+            en = "Efficient polyphase half-band linear-phase filter ideal for 2x/4x/8x cascades."
+        case "furinaplayer-sinc-m":
+            en = "Medium-length Kaiser-window polyphase Sinc filter with low IMD and flat passband."
+        case "furinaplayer-sinc-long":
+            en = "Long Kaiser-window polyphase Sinc filter with strictly constant group delay."
+        case "furinaplayer-sinc-xla":
+            en = "Mastering-grade ultra-long Kaiser Sinc filter preserving full-bandwidth spatial air."
+        case "furinaplayer-steep-short":
+            en = "Short Blackman-Harris steep brickwall filter for low CPU overhead."
+        case "furinaplayer-steep-long":
+            en = "150 dB steep brickwall filter for deep suppression of ultrasonic imaging."
+        case "furinaplayer-steep-xla":
+            en = "Flagship ultra-long steep brickwall filter with an ultra-narrow transition band."
+        case "furinaplayer-minring-lp":
+            en = "Lightweight minimum-phase anti-ringing filter for crisp percussive and plucked attacks."
+        case "furinaplayer-minring-mp":
+            en = "Classic minimum-phase anti-ringing filter with zero pre-ringing and focused transients."
+        case "furinaplayer-minring-extreme":
+            en = "Extreme minimum-phase anti-ringing filter (beta=17) combining deep stopband with zero pre-ringing."
+        case "furinaplayer-apod-fast":
+            en = "Lightweight apodizing filter that softens harsh digital edges on early recordings."
+        case "furinaplayer-apod-gauss":
+            en = "Gaussian apodizing linear-phase filter eliminating brickwall harmonic glare."
+        case "furinaplayer-apod-extreme":
+            en = "Extreme minimum-phase apodizing filter that eliminates pre-ringing artifacts."
+        default:
+            return profile.description
+        }
+        return Loc.t(profile.description, en)
     }
 }
 

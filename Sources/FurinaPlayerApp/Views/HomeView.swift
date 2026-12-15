@@ -6,6 +6,14 @@ struct HomeView: View {
     let onOpenFolder: () -> Void
     @State private var activityTab: Int = 0 // 0 = Played, 1 = Recently Added
 
+    private var cardBg: Color {
+        vm.isLightAppearance ? Color.black.opacity(0.045) : Color.white.opacity(0.07)
+    }
+
+    private var cardStroke: Color {
+        vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.11)
+    }
+
     private var spotlightTrack: TrackItem? {
         vm.currentTrack ?? vm.featuredTrack ?? vm.tracks.first
     }
@@ -16,26 +24,42 @@ struct HomeView: View {
         return vm.featuredArtwork
     }
 
+    private var homeLyrics: [LyricLineItem] {
+        if !vm.currentLyrics.isEmpty { return vm.currentLyrics }
+        if let t = spotlightTrack, !t.isStreaming {
+            return LyricParser.loadSidecarLyrics(for: t.fileURL)
+        }
+        return []
+    }
+
     private var activeLyricPrimary: String {
-        if let idx = vm.activeLyricIndex, vm.currentLyrics.indices.contains(idx) {
-            return vm.currentLyrics[idx].text
+        let lines = homeLyrics
+        if !lines.isEmpty {
+            let idx = min(max(vm.activeLyricIndex ?? 0, 0), lines.count - 1)
+            return lines[idx].text
         }
         if let t = spotlightTrack {
-            return "\(t.title) • \(t.artist)"
+            return Loc.t("暂无歌词 · \(t.title)", "No Lyrics · \(t.title)")
         }
-        return Loc.t("从你的音乐库开始播放。", "Start listening from your local music library.")
+        return Loc.t("从你的音乐库或在线歌单开始播放", "Start listening from your library or streams")
     }
 
     private var activeLyricSecondary: String {
-        if let idx = vm.activeLyricIndex, vm.currentLyrics.indices.contains(idx) {
-            if let tr = vm.currentLyrics[idx].translation {
+        let lines = homeLyrics
+        if !lines.isEmpty {
+            let idx = min(max(vm.activeLyricIndex ?? 0, 0), lines.count - 1)
+            if let tr = lines[idx].translation, !tr.isEmpty {
                 return tr
             }
-            if vm.currentLyrics.indices.contains(idx + 1) {
-                return vm.currentLyrics[idx + 1].text
+            if lines.indices.contains(idx + 1) {
+                return lines[idx + 1].text
             }
+            return spotlightTrack?.artist ?? ""
         }
-        return Loc.t("CoreAudio 原生实时管线 • Accelerate vDSP 就绪", "Native CoreAudio Real-Time Engine • Accelerate vDSP Ready")
+        if let t = spotlightTrack {
+            return "\(t.artist) • \(t.album)"
+        }
+        return Loc.t("暂无歌词同步信息", "No synchronized lyrics loaded")
     }
 
     var body: some View {
@@ -90,7 +114,7 @@ struct HomeView: View {
 
                 Text(spotlightTrack != nil ? "\(spotlightTrack!.artist)  •  \(spotlightTrack!.album)" : Loc.t("原生 Swift / CoreAudio / Metal • 支持 macOS Monterey 12+", "Native Swift / CoreAudio / Metal • macOS Monterey 12+"))
                     .font(.system(size: 13))
-                    .foregroundColor(.white.opacity(0.78))
+                    .foregroundColor(.secondary)
                     .lineLimit(1)
 
                 // Action buttons row matching ECHO screenshot
@@ -119,11 +143,11 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
 
-                    glassPillButton(title: Loc.t("查看专辑", "Album"), icon: "opticaldisc") {
+                    glassPillButton(title: Loc.t("查看专辑", "Albums"), icon: "opticaldisc") {
                         vm.selectedTab = .albums
                     }
 
-                    glassPillButton(title: Loc.t("换一首", "Switch"), icon: "shuffle") {
+                    glassPillButton(title: Loc.t("换一首", "Next Pick"), icon: "shuffle") {
                         if vm.tracks.isEmpty {
                             onOpenFolder()
                         } else {
@@ -152,28 +176,35 @@ struct HomeView: View {
                     Text((vm.settings.preferLiquidGlass && LiquidGlassSupport.isSupported) ? Loc.t("液态玻璃已启用", "Liquid Glass Active") : LiquidGlassSupport.osVersionString)
                 }
                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundColor(.white.opacity(0.62))
+                .foregroundColor(.secondary)
 
-                Divider().background(Color.white.opacity(0.12))
+                Divider().background(cardStroke)
 
-                // 2-line live lyric / quote bar (.home-now-lyric)
-                HStack(alignment: .top, spacing: 8) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color(red: 0.25, green: 0.72, blue: 1.0))
-                        .frame(width: 3, height: 30)
-                        .padding(.top, 2)
+                // 2-line live scrolling lyric bar (.home-now-lyric)
+                Button {
+                    vm.selectedTab = .nowPlaying
+                } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(Color(red: 0.25, green: 0.72, blue: 1.0))
+                            .frame(width: 3, height: 32)
+                            .padding(.top, 2)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(activeLyricPrimary)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.92))
-                            .lineLimit(1)
-                        Text(activeLyricSecondary)
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.58))
-                            .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(activeLyricPrimary)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.primary.opacity(0.94))
+                                .lineLimit(1)
+                            Text(activeLyricSecondary)
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        .clipped()
                     }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -183,12 +214,12 @@ struct HomeView: View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(.white.opacity(0.9))
+                .foregroundColor(.primary.opacity(0.9))
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
-                .background(Color.white.opacity(0.10))
+                .background(vm.isLightAppearance ? Color.black.opacity(0.05) : Color.white.opacity(0.10))
                 .cornerRadius(8)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.12), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(cardStroke, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
@@ -216,22 +247,22 @@ struct HomeView: View {
             HStack(spacing: 12) {
                 Image(systemName: icon)
                     .font(.system(size: 18))
-                    .foregroundColor(.white.opacity(0.68))
+                    .foregroundColor(.secondary)
                     .frame(width: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(count)
                         .font(.system(size: 20, weight: .bold, design: .rounded))
                     Text(label)
                         .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.65))
+                        .foregroundColor(.secondary)
                 }
                 Spacer()
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
-            .background(Color.white.opacity(0.07))
+            .background(cardBg)
             .cornerRadius(12)
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.11), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(cardStroke, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -265,7 +296,7 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5))
-                .foregroundColor(.white.opacity(0.65))
+                .foregroundColor(.secondary)
             }
 
             if items.isEmpty {
@@ -292,7 +323,7 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5))
-                .foregroundColor(.white.opacity(0.65))
+                .foregroundColor(.secondary)
             }
 
             if picks.isEmpty {
@@ -318,7 +349,7 @@ struct HomeView: View {
                     .lineLimit(1)
                 Text(track.artist)
                     .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.62))
+                    .foregroundColor(.secondary)
                     .lineLimit(1)
             }
             .frame(width: 128, alignment: .leading)
@@ -333,12 +364,12 @@ struct HomeView: View {
                 Text(Loc.t("导入音乐文件夹后，这里将展示封面卡片与推荐曲目", "Import a music folder to populate recent activity and recommendations"))
             }
             .font(.system(size: 12))
-            .foregroundColor(.white.opacity(0.7))
+            .foregroundColor(.secondary)
             .padding(20)
             .frame(maxWidth: .infinity)
-            .background(Color.white.opacity(0.05))
+            .background(cardBg)
             .cornerRadius(12)
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(cardStroke, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -349,9 +380,9 @@ struct HomeView: View {
                 Text(Loc.t("本周回声", "Weekly Echo"))
                     .font(.system(size: 14, weight: .bold))
                 Spacer()
-                Text(Loc.t("84天热力", "84d"))
+                Text(Loc.t("84天热力", "Last 84d"))
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.5))
+                    .foregroundColor(.secondary)
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 14) {
@@ -360,14 +391,14 @@ struct HomeView: View {
                         .font(.system(size: 24, weight: .bold, design: .rounded))
                     Text(Loc.t("首", "tracks"))
                         .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.65))
+                        .foregroundColor(.secondary)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text("\(vm.weeklyEcho.totalMinutes)")
                         .font(.system(size: 24, weight: .bold, design: .rounded))
                     Text(Loc.t("分钟", "min"))
                         .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.65))
+                        .foregroundColor(.secondary)
                 }
             }
 
@@ -387,19 +418,19 @@ struct HomeView: View {
 
             HStack(spacing: 4) {
                 Spacer()
-                Text(Loc.t("少", "Less")).font(.system(size: 9.5)).foregroundColor(.white.opacity(0.5))
+                Text(Loc.t("少", "Less")).font(.system(size: 9.5)).foregroundColor(.secondary)
                 ForEach(0..<5, id: \.self) { lv in
                     RoundedRectangle(cornerRadius: 2)
                         .fill(heatColor(level: lv))
                         .frame(width: 10, height: 10)
                 }
-                Text(Loc.t("多", "More")).font(.system(size: 9.5)).foregroundColor(.white.opacity(0.5))
+                Text(Loc.t("多", "More")).font(.system(size: 9.5)).foregroundColor(.secondary)
             }
         }
         .padding(16)
-        .background(Color.white.opacity(0.07))
+        .background(cardBg)
         .cornerRadius(12)
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.11), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(cardStroke, lineWidth: 1))
     }
 
     private func heatColor(level: Int) -> Color {
@@ -408,7 +439,7 @@ struct HomeView: View {
         case 2: return Color(red: 0.18, green: 0.52, blue: 0.96).opacity(0.58)
         case 3: return Color(red: 0.22, green: 0.62, blue: 1.00).opacity(0.78)
         case 4: return Color(red: 0.30, green: 0.78, blue: 1.00)
-        default: return Color.white.opacity(0.08)
+        default: return vm.isLightAppearance ? Color.black.opacity(0.06) : Color.white.opacity(0.08)
         }
     }
 
@@ -423,13 +454,13 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11))
-                .foregroundColor(.white.opacity(0.6))
+                .foregroundColor(.secondary)
             }
 
             if vm.artistRankings.isEmpty {
                 Text(Loc.t("播放曲目后自动生成榜单", "Play tracks to populate artist rankings"))
                     .font(.system(size: 11.5))
-                    .foregroundColor(.white.opacity(0.55))
+                    .foregroundColor(.secondary)
                     .padding(.vertical, 8)
             } else {
                 ForEach(Array(vm.artistRankings.prefix(4).enumerated()), id: \.element.id) { idx, item in
@@ -440,7 +471,7 @@ struct HomeView: View {
                         HStack(spacing: 10) {
                             Text("\(idx + 1)")
                                 .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundColor(idx == 0 ? Color(red: 0.35, green: 0.82, blue: 1.0) : .white.opacity(0.55))
+                                .foregroundColor(idx == 0 ? Color(red: 0.35, green: 0.82, blue: 1.0) : .secondary)
                                 .frame(width: 16)
                             Text(item.artist)
                                 .font(.system(size: 12.5, weight: .medium))
@@ -448,7 +479,7 @@ struct HomeView: View {
                             Spacer()
                             Text("\(item.playCount > 0 ? item.playCount : item.trackCount) " + (item.playCount > 0 ? Loc.t("次", "plays") : Loc.t("首", "tracks")))
                                 .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.6))
+                                .foregroundColor(.secondary)
                         }
                         .padding(.vertical, 4)
                     }
@@ -457,8 +488,8 @@ struct HomeView: View {
             }
         }
         .padding(16)
-        .background(Color.white.opacity(0.07))
+        .background(cardBg)
         .cornerRadius(12)
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.11), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(cardStroke, lineWidth: 1))
     }
 }

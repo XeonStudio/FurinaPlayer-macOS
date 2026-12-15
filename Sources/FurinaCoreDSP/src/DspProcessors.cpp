@@ -523,72 +523,494 @@ void MultibandCompressor3Band::process(float* interleavedLR, int32_t frameCount)
     }
 }
 
-void NeoverbProcessor::configure(float sampleRate, float roomSize, float damping, float mix) noexcept {
-    const float scale = std::clamp(sampleRate / 44100.0f, 0.5f, 2.0f);
-    constexpr std::array<size_t, kNumCombs> baseL{1116, 1188, 1277, 1356};
-    constexpr std::array<size_t, kNumCombs> baseR{1139, 1211, 1300, 1379};
-    for (size_t c = 0; c < kNumCombs; ++c) {
-        _combLenL[c] = std::clamp<size_t>(static_cast<size_t>(baseL[c] * scale), 64, 2047);
-        _combLenR[c] = std::clamp<size_t>(static_cast<size_t>(baseR[c] * scale), 64, 2047);
+template <size_t MaxDelay>
+void NeoverbFdnTank<MaxDelay>::reset() noexcept {
+    for (auto& b : delayBuf) b.fill(0.0f);
+    writePos.fill(0);
+    xoLpState.fill(0.0f);
+    dampState.fill(0.0f);
+    for (auto& b : apBufL) b.fill(0.0f);
+    for (auto& b : apBufR) b.fill(0.0f);
+    apPosL.fill(0);
+    apPosR.fill(0);
+    attackEnv = 0.0f;
+}
+
+template <size_t MaxDelay>
+void NeoverbFdnTank<MaxDelay>::configure(
+    float sampleRate,
+    float spaceSeconds,
+    int32_t tankType,
+    float sizeParam,
+    float diffusionPct,
+    float attackPct,
+    float crossoverHz,
+    float hiLoBalance,
+    float dampingHz,
+    const std::array<size_t, kChannels>& baseDelays,
+    const std::array<size_t, kAllpassCount>& baseApL,
+    const std::array<size_t, kAllpassCount>& baseApR
+) noexcept {
+    const float sr = std::max(sampleRate, 8000.0f);
+    const float srScale = std::clamp(sr / 48000.0f, 0.25f, 4.0f);
+    const float sizeScale = std::clamp(0.45f + sizeParam * 0.07f, 0.4f, 2.6f);
+    const float typeScale = (tankType == 1) ? 1.12f : (tankType == 2 ? 0.90f : 1.0f);
+    const float t60 = std::clamp(spaceSeconds, 0.15f, 20.0f);
+
+    for (size_t c = 0; c < kChannels; ++c) {
+        const size_t rawLen = static_cast<size_t>(static_cast<float>(baseDelays[c]) * srScale * sizeScale * typeScale);
+        delayLen[c] = std::clamp<size_t>(rawLen, 128, MaxDelay - 8);
+        if (writePos[c] >= delayLen[c]) {
+            writePos[c] %= delayLen[c];
+        }
+        const float effectiveDelaySec = static_cast<float>(delayLen[c]) * 0.88f / sr;
+        const float g = std::pow(10.0f, -3.0f * effectiveDelaySec / t60);
+        decayGain[c] = std::clamp(g, 0.10f, 0.985f);
     }
-    _feedback = 0.60f + std::clamp(roomSize, 0.0f, 1.0f) * 0.34f;
-    _damp = std::clamp(damping, 0.0f, 0.9f) * 0.65f;
-    _mix = std::clamp(mix, 0.0f, 1.0f);
+
+    for (size_t a = 0; a < kAllpassCount; ++a) {
+        apLenL[a] = std::clamp<size_t>(static_cast<size_t>(static_cast<float>(baseApL[a]) * srScale), 32, 1023);
+        apLenR[a] = std::clamp<size_t>(static_cast<size_t>(static_cast<float>(baseApR[a]) * srScale), 32, 1023);
+        if (apPosL[a] >= apLenL[a]) apPosL[a] %= apLenL[a];
+        if (apPosR[a] >= apLenR[a]) apPosR[a] %= apLenR[a];
+    }
+
+    diffusionGain = std::clamp(diffusionPct, 0.0f, 100.0f) * 0.0062f;
+
+    const float xoFreq = std::clamp(crossoverHz, 60.0f, std::min(6000.0f, sr * 0.42f));
+    xoAlpha = std::clamp(1.0f - std::exp(-2.0f * kPi * xoFreq / sr), 0.001f, 0.99f);
+
+    const float dampFreq = std::clamp(dampingHz, 250.0f, std::min(19000.0f, sr * 0.46f));
+    dampAlpha = std::clamp(1.0f - std::exp(-2.0f * kPi * dampFreq / sr), 0.005f, 0.995f);
+
+    // hiLoBalance: 0.0 = warm/low-dominant, 0.5 = balanced, 1.0 = bright/high-dominant
+    const float bal = std::clamp(hiLoBalance, 0.0f, 1.0f);
+    loScale = std::clamp(1.12f - bal * 0.36f, 0.65f, 1.15f);
+    hiScale = std::clamp(0.55f + bal * 0.55f, 0.45f, 1.10f);
+
+    const float atkNorm = std::clamp(attackPct, 0.0f, 100.0f) * 0.01f;
+    attackDepth = atkNorm * 0.65f;
+    const float atkMs = 5.0f + atkNorm * 95.0f;
+    attackCoeff = std::exp(-1.0f / (atkMs * 0.001f * sr));
+}
+
+template <size_t MaxDelay>
+void NeoverbFdnTank<MaxDelay>::processSample(float inL, float inR, const std::array<float, kChannels>& modSamples, float& outL, float& outR) noexcept {
+    const float inLevel = std::max(std::fabs(inL), std::fabs(inR));
+    attackEnv = attackCoeff * attackEnv + (1.0f - attackCoeff) * inLevel;
+    float atkGain = 1.0f;
+    if (attackDepth > 0.001f && inLevel > attackEnv && inLevel > 1e-6f) {
+        const float ratio = std::clamp(attackEnv / inLevel, 0.0f, 1.0f);
+        atkGain = (1.0f - attackDepth) + attackDepth * ratio;
+    }
+    float diffL = inL * atkGain;
+    float diffR = inR * atkGain;
+
+    for (size_t a = 0; a < kAllpassCount; ++a) {
+        const size_t pL = apPosL[a];
+        const float bufL = apBufL[a][pL];
+        const float vnL = diffL - diffusionGain * bufL;
+        apBufL[a][pL] = vnL;
+        diffL = bufL + diffusionGain * vnL;
+        apPosL[a] = (pL + 1) % apLenL[a];
+
+        const size_t pR = apPosR[a];
+        const float bufR = apBufR[a][pR];
+        const float vnR = diffR - diffusionGain * bufR;
+        apBufR[a][pR] = vnR;
+        diffR = bufR + diffusionGain * vnR;
+        apPosR[a] = (pR + 1) % apLenR[a];
+    }
+
+    std::array<float, kChannels> taps{};
+    std::array<float, kChannels> filtered{};
+    for (size_t c = 0; c < kChannels; ++c) {
+        const size_t len = delayLen[c];
+        const float margin = static_cast<float>(std::min<size_t>(160, len / 8));
+        const float mod = std::clamp(modSamples[c], -margin * 0.65f, margin * 0.65f);
+        const float d = std::clamp(static_cast<float>(len) - margin + mod, 8.0f, static_cast<float>(len - 4));
+        float readPos = static_cast<float>(writePos[c]) - d;
+        while (readPos < 0.0f) readPos += static_cast<float>(len);
+        const size_t idx0 = static_cast<size_t>(readPos) % len;
+        const size_t idx1 = (idx0 + 1) % len;
+        const float frac = readPos - std::floor(readPos);
+        const float tap = delayBuf[c][idx0] * (1.0f - frac) + delayBuf[c][idx1] * frac;
+        taps[c] = tap;
+
+        xoLpState[c] += xoAlpha * (tap - xoLpState[c]);
+        if (std::fabs(xoLpState[c]) < 1e-20f) xoLpState[c] = 0.0f;
+        const float lo = xoLpState[c];
+        const float hi = tap - lo;
+        dampState[c] += dampAlpha * (hi - dampState[c]);
+        if (std::fabs(dampState[c]) < 1e-20f) dampState[c] = 0.0f;
+
+        const float fbVal = (lo * loScale + dampState[c] * hiScale) * decayGain[c];
+        filtered[c] = std::clamp(fbVal, -4.0f, 4.0f);
+    }
+
+    // 4-channel unitary Hadamard matrix H4 * 0.5
+    const float h0 = 0.5f * (filtered[0] + filtered[1] + filtered[2] + filtered[3]);
+    const float h1 = 0.5f * (filtered[0] - filtered[1] + filtered[2] - filtered[3]);
+    const float h2 = 0.5f * (filtered[0] + filtered[1] - filtered[2] - filtered[3]);
+    const float h3 = 0.5f * (filtered[0] - filtered[1] - filtered[2] + filtered[3]);
+
+    const std::array<float, kChannels> mixed{
+        h0 + diffL * 0.5f,
+        h1 + diffR * 0.5f,
+        h2 + diffL * 0.5f,
+        h3 + diffR * 0.5f
+    };
+
+    for (size_t c = 0; c < kChannels; ++c) {
+        float val = mixed[c];
+        if (std::fabs(val) < 1e-20f) val = 0.0f;
+        delayBuf[c][writePos[c]] = val;
+        writePos[c] = (writePos[c] + 1) % delayLen[c];
+    }
+
+    outL = 0.5f * (taps[0] + taps[2] - 0.35f * taps[1]);
+    outR = 0.5f * (taps[1] + taps[3] - 0.35f * taps[0]);
+}
+
+void NeoverbProcessor::configureParametricBiquad(StereoBiquad& biquad, float sampleRate, const FurinaParametricBand& band) noexcept {
+    const float sr = std::max(sampleRate, 8000.0f);
+    const float freq = std::clamp(band.freqHz, 20.0f, sr * 0.485f);
+    const float q = std::clamp(band.q, 0.1f, 20.0f);
+    const float gain = std::clamp(band.gainDb, -24.0f, 24.0f);
+    switch (band.filterType) {
+        case 1: biquad.setLowShelf(sr, freq, q, gain); break;
+        case 2: biquad.setHighShelf(sr, freq, q, gain); break;
+        case 3: biquad.setLowPass(sr, freq, q); break;
+        case 4: biquad.setHighPass(sr, freq, q); break;
+        case 5: biquad.setNotch(sr, freq, q); break;
+        case 0:
+        default: biquad.setPeaking(sr, freq, q, gain); break;
+    }
+}
+
+void NeoverbProcessor::configure(float sampleRate, float roomSize, float damping, float mix) noexcept {
+    FurinaNeoverbConfig legacy{};
+    legacy.enabled = true;
+    legacy.blendX = 0.5f;
+    legacy.blendY = 0.65f;
+    legacy.reflectionsSpace = 20.0f + std::clamp(roomSize, 0.0f, 1.0f) * 40.0f;
+    legacy.reflectionsTimeMs = 18.0f + std::clamp(roomSize, 0.0f, 1.0f) * 45.0f;
+    legacy.reflectionsSize = 5.0f + std::clamp(roomSize, 0.0f, 1.0f) * 8.0f;
+    legacy.reflectionsDiffusion = 85.0f;
+    legacy.reflectionsAngle = 35.0f;
+    legacy.reflectionsLowpassHz = 2500.0f + (1.0f - std::clamp(damping, 0.0f, 1.0f)) * 9000.0f;
+    legacy.plateSpace = 0.55f + std::clamp(roomSize, 0.0f, 1.0f) * 2.2f;
+    legacy.plateSize = 6.0f + std::clamp(roomSize, 0.0f, 1.0f) * 6.0f;
+    legacy.plateDiffusion = 45.0f;
+    legacy.plateAttackPct = 20.0f;
+    legacy.plateCrossoverHz = 400.0f;
+    legacy.plateHiLoBalance = 0.5f - std::clamp(damping, 0.0f, 1.0f) * 0.35f;
+    legacy.plateDampingHz = 1800.0f + (1.0f - std::clamp(damping, 0.0f, 1.0f)) * 10000.0f;
+    legacy.hallSpace = 0.85f + std::clamp(roomSize, 0.0f, 1.0f) * 3.8f;
+    legacy.hallSize = 8.0f + std::clamp(roomSize, 0.0f, 1.0f) * 10.0f;
+    legacy.hallDiffusion = 35.0f;
+    legacy.hallAttackPct = 35.0f;
+    legacy.hallCrossoverHz = 550.0f;
+    legacy.hallHiLoBalance = 0.5f - std::clamp(damping, 0.0f, 1.0f) * 0.35f;
+    legacy.hallDampingHz = 1600.0f + (1.0f - std::clamp(damping, 0.0f, 1.0f)) * 10000.0f;
+    legacy.modMode = 0;
+    legacy.modRateHz = 0.45f;
+    legacy.modDepthPct = 20.0f;
+    legacy.preDelayMs = 8.0f;
+    legacy.smoothPct = 50.0f;
+    legacy.dryWetPct = std::clamp(mix, 0.0f, 1.0f) * 100.0f;
+    legacy.levelDb = 0.0f;
+    configure(sampleRate, legacy);
+}
+
+void NeoverbProcessor::configure(float sampleRate, const FurinaNeoverbConfig& cfg) noexcept {
+    const float sr = std::max(sampleRate, 8000.0f);
+    const float srScale = std::clamp(sr / 48000.0f, 0.25f, 4.0f);
+
+    // Bilinear 3-engine blend: Top (y=0) = Early Reflections, Bottom-Left (x=0,y=1) = Plate, Bottom-Right (x=1,y=1) = Hall
+    const float bx = std::clamp(cfg.blendX, 0.0f, 1.0f);
+    const float by = std::clamp(cfg.blendY, 0.0f, 1.0f);
+    _wRefl = 1.0f - by;
+    _wPlate = by * (1.0f - bx);
+    _wHall = by * bx;
+
+    // Pre-delay
+    const float preDelayMs = std::clamp(cfg.preDelayMs, 0.0f, 500.0f);
+    _preDelayFrames = std::clamp<size_t>(static_cast<size_t>(preDelayMs * 0.001f * sr), 0, kPreDelayMaxFrames - 1);
+
+    // Early reflections 8-tap stereo buffer + exponential angle slope
+    constexpr std::array<float, kNumErTaps> kTapRatios{0.07f, 0.14f, 0.23f, 0.34f, 0.47f, 0.62f, 0.79f, 0.97f};
+    const float reflTimeMs = std::clamp(cfg.reflectionsTimeMs, 5.0f, 350.0f);
+    const float reflSpaceScale = 0.55f + std::clamp(cfg.reflectionsSpace, 1.0f, 100.0f) * 0.012f;
+    const float reflSizeScale = 0.70f + std::clamp(cfg.reflectionsSize, 1.0f, 40.0f) * 0.05f;
+    const float spanSamples = std::clamp(reflTimeMs * 0.001f * sr * reflSpaceScale * reflSizeScale, 64.0f, static_cast<float>(kErMaxFrames - 64));
+
+    const float angleNorm = std::clamp(cfg.reflectionsAngle, 0.0f, 90.0f) / 90.0f;
+    const float slope = 0.06f + angleNorm * 0.36f;
+    float energyL = 0.0f, energyR = 0.0f;
+    for (size_t t = 0; t < kNumErTaps; ++t) {
+        const size_t baseOff = std::clamp<size_t>(static_cast<size_t>(kTapRatios[t] * spanSamples), 8, kErMaxFrames - 48);
+        const size_t stereoSkew = static_cast<size_t>((7.0f + static_cast<float>(t) * 4.5f) * srScale);
+        _erTapOffsetL[t] = baseOff;
+        _erTapOffsetR[t] = std::min<size_t>(baseOff + stereoSkew, kErMaxFrames - 8);
+
+        const float env = std::exp(-slope * static_cast<float>(t));
+        const float pan = (t % 2 == 0) ? (0.65f + 0.20f * angleNorm) : (0.35f - 0.15f * angleNorm);
+        _erTapGainL[t] = env * pan;
+        _erTapGainR[t] = env * (1.0f - pan);
+        energyL += _erTapGainL[t] * _erTapGainL[t];
+        energyR += _erTapGainR[t] * _erTapGainR[t];
+    }
+    const float normL = 1.0f / std::max(std::sqrt(energyL), 1e-4f);
+    const float normR = 1.0f / std::max(std::sqrt(energyR), 1e-4f);
+    for (size_t t = 0; t < kNumErTaps; ++t) {
+        _erTapGainL[t] *= normL * 0.65f;
+        _erTapGainR[t] *= normR * 0.65f;
+    }
+
+    _erApLenL[0] = std::clamp<size_t>(static_cast<size_t>(142.0f * srScale), 32, 1023);
+    _erApLenL[1] = std::clamp<size_t>(static_cast<size_t>(379.0f * srScale), 32, 1023);
+    _erApLenR[0] = std::clamp<size_t>(static_cast<size_t>(157.0f * srScale), 32, 1023);
+    _erApLenR[1] = std::clamp<size_t>(static_cast<size_t>(401.0f * srScale), 32, 1023);
+    for (size_t a = 0; a < kErApCount; ++a) {
+        if (_erApPosL[a] >= _erApLenL[a]) _erApPosL[a] %= _erApLenL[a];
+        if (_erApPosR[a] >= _erApLenR[a]) _erApPosR[a] %= _erApLenR[a];
+    }
+    _erDiffusionGain = std::clamp(cfg.reflectionsDiffusion, 0.0f, 100.0f) * 0.0062f;
+    _erLowpass.setLowPass(sr, std::clamp(cfg.reflectionsLowpassHz, 200.0f, sr * 0.46f), 0.707f);
+
+    // Plate & Hall 4-channel Hadamard FDNs
+    constexpr std::array<size_t, 4> kPlateDelays{1381, 1693, 2029, 2411};
+    constexpr std::array<size_t, 2> kPlateApL{163, 271};
+    constexpr std::array<size_t, 2> kPlateApR{181, 293};
+    _plateTank.configure(
+        sr, cfg.plateSpace, cfg.plateType, cfg.plateSize, cfg.plateDiffusion,
+        cfg.plateAttackPct, cfg.plateCrossoverHz, cfg.plateHiLoBalance, cfg.plateDampingHz,
+        kPlateDelays, kPlateApL, kPlateApR
+    );
+
+    constexpr std::array<size_t, 4> kHallDelays{2293, 2857, 3491, 4177};
+    constexpr std::array<size_t, 2> kHallApL{211, 353};
+    constexpr std::array<size_t, 2> kHallApR{227, 379};
+    _hallTank.configure(
+        sr, cfg.hallSpace, cfg.hallType, cfg.hallSize, cfg.hallDiffusion,
+        cfg.hallAttackPct, cfg.hallCrossoverHz, cfg.hallHiLoBalance, cfg.hallDampingHz,
+        kHallDelays, kHallApL, kHallApR
+    );
+
+    // Pre-EQ & Reverb-EQ (3 bands each)
+    _preEqEnabled = cfg.preEqEnabled;
+    for (size_t i = 0; i < 3; ++i) {
+        _preEqActive[i] = cfg.preEqEnabled && cfg.preEqBands[i].enabled;
+        if (_preEqActive[i]) {
+            configureParametricBiquad(_preEqFilters[i], sr, cfg.preEqBands[i]);
+        }
+    }
+
+    _reverbEqEnabled = cfg.reverbEqEnabled;
+    for (size_t i = 0; i < 3; ++i) {
+        _reverbEqActive[i] = cfg.reverbEqEnabled && cfg.reverbEqBands[i].enabled;
+        if (_reverbEqActive[i]) {
+            configureParametricBiquad(_reverbEqFilters[i], sr, cfg.reverbEqBands[i]);
+        }
+    }
+
+    _autoCutEnabled = cfg.autoCutEnabled;
+    _autoCutHpf.setHighPass(sr, 95.0f, 0.707f);
+    _autoCutMudDip.setPeaking(sr, 280.0f, 0.85f, -3.5f);
+
+    // LFO modulation
+    _modMode = cfg.modMode;
+    const float modRate = std::clamp(cfg.modRateHz, 0.05f, 10.0f);
+    _modPhaseInc = modRate / sr;
+    _modDepthSamples = std::clamp(cfg.modDepthPct, 0.0f, 100.0f) * 0.01f * (0.0025f * sr);
+    _modRandAlpha = std::clamp(1.0f - std::exp(-2.0f * kPi * (modRate * 2.5f) / sr), 0.0001f, 0.5f);
+
+    // Smooth transient softener
+    _smoothAmount = std::clamp(cfg.smoothPct, 0.0f, 100.0f) * 0.01f;
+    _smoothAttackCoeff = std::exp(-1.0f / (0.035f * sr));
+    _smoothReleaseCoeff = std::exp(-1.0f / (0.140f * sr));
+
+    // Unmask sidechain ducking
+    _unmaskEnabled = cfg.unmaskEnabled;
+    _unmaskAmount = std::clamp(cfg.unmaskAmountPct, 0.0f, 100.0f) * 0.01f;
+    _unmaskAttackCoeff = std::exp(-1.0f / (0.006f * sr));
+    _unmaskReleaseCoeff = std::exp(-1.0f / (0.150f * sr));
+
+    // Dry/Wet + Output level
+    const float wetNorm = std::clamp(cfg.dryWetPct, 0.0f, 100.0f) * 0.01f;
+    _dryGain = std::cos(wetNorm * 0.5f * kPi);
+    _wetGain = std::sin(wetNorm * 0.5f * kPi);
+    _levelGain = dbToLinear(std::clamp(cfg.levelDb, -24.0f, 12.0f));
 }
 
 void NeoverbProcessor::reset() noexcept {
-    for (auto& b : _combBufL) b.fill(0.0f);
-    for (auto& b : _combBufR) b.fill(0.0f);
-    for (auto& b : _apBufL) b.fill(0.0f);
-    for (auto& b : _apBufR) b.fill(0.0f);
-    _combPosL.fill(0); _combPosR.fill(0);
-    _combFilterL.fill(0.0f); _combFilterR.fill(0.0f);
-    _apPosL.fill(0); _apPosR.fill(0);
+    _preDelayBufL.fill(0.0f);
+    _preDelayBufR.fill(0.0f);
+    _preDelayWritePos = 0;
+
+    _erBufL.fill(0.0f);
+    _erBufR.fill(0.0f);
+    _erWritePos = 0;
+    for (auto& b : _erApBufL) b.fill(0.0f);
+    for (auto& b : _erApBufR) b.fill(0.0f);
+    _erApPosL.fill(0);
+    _erApPosR.fill(0);
+    _erLowpass.reset();
+
+    _plateTank.reset();
+    _hallTank.reset();
+
+    for (auto& f : _preEqFilters) f.reset();
+    for (auto& f : _reverbEqFilters) f.reset();
+    _autoCutHpf.reset();
+    _autoCutMudDip.reset();
+
+    _modPhase = 0.0f;
+    _modRandTarget.fill(0.0f);
+    _modRandSmooth.fill(0.0f);
+    _smoothEnv = 0.0f;
+    _unmaskEnv = 0.0f;
 }
 
 void NeoverbProcessor::process(float* interleavedLR, int32_t frameCount) noexcept {
-    const float dry = 1.0f - _mix * 0.5f;
-    const float wet = _mix * 0.25f;
+    if (!interleavedLR || frameCount <= 0) return;
+
     for (int32_t i = 0; i < frameCount; ++i) {
-        const float inL = interleavedLR[i * 2];
-        const float inR = interleavedLR[i * 2 + 1];
-        const float input = (inL + inR) * 0.5f;
+        const float dryL = interleavedLR[i * 2];
+        const float dryR = interleavedLR[i * 2 + 1];
 
-        float outL = 0.0f, outR = 0.0f;
-        for (size_t c = 0; c < kNumCombs; ++c) {
-            const size_t pL = _combPosL[c];
-            const float bufL = _combBufL[c][pL];
-            _combFilterL[c] = bufL * (1.0f - _damp) + _combFilterL[c] * _damp;
-            _combBufL[c][pL] = input + _combFilterL[c] * _feedback;
-            _combPosL[c] = (pL + 1) % _combLenL[c];
-            outL += bufL;
+        // 1. Pre-delay ring
+        _preDelayBufL[_preDelayWritePos] = dryL;
+        _preDelayBufR[_preDelayWritePos] = dryR;
+        const size_t pdReadPos = (_preDelayWritePos + kPreDelayMaxFrames - _preDelayFrames) % kPreDelayMaxFrames;
+        float preL = _preDelayBufL[pdReadPos];
+        float preR = _preDelayBufR[pdReadPos];
+        _preDelayWritePos = (_preDelayWritePos + 1) % kPreDelayMaxFrames;
 
-            const size_t pR = _combPosR[c];
-            const float bufR = _combBufR[c][pR];
-            _combFilterR[c] = bufR * (1.0f - _damp) + _combFilterR[c] * _damp;
-            _combBufR[c][pR] = input + _combFilterR[c] * _feedback;
-            _combPosR[c] = (pR + 1) % _combLenR[c];
-            outR += bufR;
+        // 2. Pre-EQ
+        if (_preEqEnabled) {
+            for (size_t b = 0; b < 3; ++b) {
+                if (_preEqActive[b]) _preEqFilters[b].processSample(preL, preR);
+            }
         }
 
-        for (size_t a = 0; a < kNumAllpass; ++a) {
-            const size_t pL = _apPosL[a];
-            const float bL = _apBufL[a][pL];
-            const float vL = -outL + bL;
-            _apBufL[a][pL] = outL + bL * 0.5f;
-            _apPosL[a] = (pL + 1) % _apLenL[a];
-            outL = vL;
-
-            const size_t pR = _apPosR[a];
-            const float bR = _apBufR[a][pR];
-            const float vR = -outR + bR;
-            _apBufR[a][pR] = outR + bR * 0.5f;
-            _apPosR[a] = (pR + 1) % _apLenR[a];
-            outR = vR;
+        // 3. Smooth transient softening on reverb send
+        const float sendPeak = std::max(std::fabs(preL), std::fabs(preR));
+        if (sendPeak > _smoothEnv) {
+            _smoothEnv = _smoothAttackCoeff * _smoothEnv + (1.0f - _smoothAttackCoeff) * sendPeak;
+        } else {
+            _smoothEnv = _smoothReleaseCoeff * _smoothEnv + (1.0f - _smoothReleaseCoeff) * sendPeak;
+        }
+        if (_smoothAmount > 0.001f && sendPeak > _smoothEnv && sendPeak > 1e-6f) {
+            const float softGain = (1.0f - _smoothAmount * 0.55f) + (_smoothAmount * 0.55f) * std::clamp(_smoothEnv / sendPeak, 0.0f, 1.0f);
+            preL *= softGain;
+            preR *= softGain;
         }
 
-        interleavedLR[i * 2] = inL * dry + outL * wet;
-        interleavedLR[i * 2 + 1] = inR * dry + outR * wet;
+        // 4. LFO modulation offsets for 4 FDN channels
+        std::array<float, 4> modOffsets{};
+        if (_modDepthSamples > 0.001f) {
+            const float prevPhase = _modPhase;
+            _modPhase += _modPhaseInc;
+            if (_modPhase >= 1.0f) {
+                _modPhase -= std::floor(_modPhase);
+                if (_modMode == 1) {
+                    for (size_t c = 0; c < 4; ++c) {
+                        _rngState = _rngState * 1664525u + 1013904223u;
+                        const float u = static_cast<float>(_rngState & 0xFFFFu) / 32767.5f - 1.0f;
+                        _modRandTarget[c] = u;
+                    }
+                }
+            } else if (_modMode == 1 && prevPhase == 0.0f) {
+                for (size_t c = 0; c < 4; ++c) {
+                    _rngState = _rngState * 1664525u + 1013904223u;
+                    _modRandTarget[c] = static_cast<float>(_rngState & 0xFFFFu) / 32767.5f - 1.0f;
+                }
+            }
+            for (size_t c = 0; c < 4; ++c) {
+                if (_modMode == 1) {
+                    _modRandSmooth[c] += _modRandAlpha * (_modRandTarget[c] - _modRandSmooth[c]);
+                    modOffsets[c] = _modRandSmooth[c] * _modDepthSamples;
+                } else {
+                    const float ph = _modPhase + 0.25f * static_cast<float>(c);
+                    modOffsets[c] = std::sin(2.0f * kPi * ph) * _modDepthSamples;
+                }
+            }
+        }
+
+        // 5. Early Reflections (8-tap stereo + 2x allpass diffuser + LPF)
+        float erL = 0.0f, erR = 0.0f;
+        _erBufL[_erWritePos] = preL;
+        _erBufR[_erWritePos] = preR;
+        if (_wRefl > 1e-4f) {
+            for (size_t t = 0; t < kNumErTaps; ++t) {
+                const size_t rL = (_erWritePos + kErMaxFrames - _erTapOffsetL[t]) % kErMaxFrames;
+                const size_t rR = (_erWritePos + kErMaxFrames - _erTapOffsetR[t]) % kErMaxFrames;
+                erL += _erBufL[rL] * _erTapGainL[t];
+                erR += _erBufR[rR] * _erTapGainR[t];
+            }
+            for (size_t a = 0; a < kErApCount; ++a) {
+                const size_t pL = _erApPosL[a];
+                const float bL = _erApBufL[a][pL];
+                const float vnL = erL - _erDiffusionGain * bL;
+                _erApBufL[a][pL] = vnL;
+                erL = bL + _erDiffusionGain * vnL;
+                _erApPosL[a] = (pL + 1) % _erApLenL[a];
+
+                const size_t pR = _erApPosR[a];
+                const float bR = _erApBufR[a][pR];
+                const float vnR = erR - _erDiffusionGain * bR;
+                _erApBufR[a][pR] = vnR;
+                erR = bR + _erDiffusionGain * vnR;
+                _erApPosR[a] = (pR + 1) % _erApLenR[a];
+            }
+            _erLowpass.processSample(erL, erR);
+        }
+        _erWritePos = (_erWritePos + 1) % kErMaxFrames;
+
+        // 6. Plate & Hall FDN tanks
+        float plateL = 0.0f, plateR = 0.0f;
+        if (_wPlate > 1e-4f) {
+            _plateTank.processSample(preL, preR, modOffsets, plateL, plateR);
+        }
+
+        float hallL = 0.0f, hallR = 0.0f;
+        if (_wHall > 1e-4f) {
+            _hallTank.processSample(preL, preR, modOffsets, hallL, hallR);
+        }
+
+        // 7. Bilinear engine blend
+        float wetL = erL * _wRefl + plateL * _wPlate + hallL * _wHall;
+        float wetR = erR * _wRefl + plateR * _wPlate + hallR * _wHall;
+
+        // 8. AutoCut + Reverb-EQ
+        if (_autoCutEnabled) {
+            _autoCutHpf.processSample(wetL, wetR);
+            _autoCutMudDip.processSample(wetL, wetR);
+        }
+        if (_reverbEqEnabled) {
+            for (size_t b = 0; b < 3; ++b) {
+                if (_reverbEqActive[b]) _reverbEqFilters[b].processSample(wetL, wetR);
+            }
+        }
+
+        // 9. Unmask sidechain ducking from dry energy
+        if (_unmaskEnabled && _unmaskAmount > 0.001f) {
+            const float dryLevel = std::max(std::fabs(dryL), std::fabs(dryR));
+            if (dryLevel > _unmaskEnv) {
+                _unmaskEnv = _unmaskAttackCoeff * _unmaskEnv + (1.0f - _unmaskAttackCoeff) * dryLevel;
+            } else {
+                _unmaskEnv = _unmaskReleaseCoeff * _unmaskEnv + (1.0f - _unmaskReleaseCoeff) * dryLevel;
+            }
+            const float duck = std::clamp(1.0f / (1.0f + _unmaskAmount * _unmaskEnv * 5.0f), 0.15f, 1.0f);
+            wetL *= duck;
+            wetR *= duck;
+        }
+
+        // 10. Dry/Wet + Wet Level
+        interleavedLR[i * 2] = dryL * _dryGain + wetL * _wetGain * _levelGain;
+        interleavedLR[i * 2 + 1] = dryR * _dryGain + wetR * _wetGain * _levelGain;
     }
 }
 

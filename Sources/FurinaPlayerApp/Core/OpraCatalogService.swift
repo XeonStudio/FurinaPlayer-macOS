@@ -55,6 +55,22 @@ final class OpraCatalogService: ObservableObject {
     @Published var cachedImages: [String: NSImage] = [:]
 
     private var inFlightImageKeys: Set<String> = []
+    private var lastLoadedStats: (vendors: Int, products: Int, eqs: Int, isFallback: Bool)?
+
+    func refreshLocalizedStatusText() {
+        guard !isRefreshing, let s = lastLoadedStats else { return }
+        if s.isFallback {
+            loadStatusText = Loc.t(
+                "\(s.vendors) 个品牌 · \(s.products) 款耳机 · \(s.eqs) 组曲线 (内置库)",
+                "\(s.vendors) brands · \(s.products) models · \(s.eqs) curves (Built-in)"
+            )
+        } else {
+            loadStatusText = Loc.t(
+                "\(s.vendors) 个品牌 · \(s.products) 款耳机 · \(s.eqs) 组曲线",
+                "\(s.vendors) brands · \(s.products) models · \(s.eqs) curves"
+            )
+        }
+    }
 
     private static let imageCacheDir: URL? = {
         guard let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
@@ -134,7 +150,8 @@ final class OpraCatalogService: ObservableObject {
                     self.productsByVendor = parsed.byVendor
                     self.totalPresetCount = parsed.eqCount
                     self.isLoading = false
-                    self.loadStatusText = "\(parsed.vendors.count) 个品牌 · \(parsed.products.count) 款耳机 · \(parsed.eqCount) 组曲线"
+                    self.lastLoadedStats = (parsed.vendors.count, parsed.products.count, parsed.eqCount, false)
+                    self.refreshLocalizedStatusText()
                     self.prefetchTopLogos()
                 }
             } else {
@@ -145,7 +162,8 @@ final class OpraCatalogService: ObservableObject {
                     self.productsByVendor = fb.byVendor
                     self.totalPresetCount = fb.eqCount
                     self.isLoading = false
-                    self.loadStatusText = "\(fb.vendors.count) 个品牌 · \(fb.products.count) 款耳机 · \(fb.eqCount) 组曲线 (内置库)"
+                    self.lastLoadedStats = (fb.vendors.count, fb.products.count, fb.eqCount, true)
+                    self.refreshLocalizedStatusText()
                 }
             }
         }
@@ -171,7 +189,8 @@ final class OpraCatalogService: ObservableObject {
                             self.productsByVendor = parsed.byVendor
                             self.totalPresetCount = parsed.eqCount
                             self.isRefreshing = false
-                            self.loadStatusText = "\(parsed.vendors.count) 个品牌 · \(parsed.products.count) 款耳机 · \(parsed.eqCount) 组曲线"
+                            self.lastLoadedStats = (parsed.vendors.count, parsed.products.count, parsed.eqCount, false)
+                            self.refreshLocalizedStatusText()
                         }
                         return
                     }

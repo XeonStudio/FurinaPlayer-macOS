@@ -8,6 +8,15 @@ enum LibraryFilterMode: String, CaseIterable, Identifiable {
     case favorites = "我喜欢"
 
     var id: String { rawValue }
+
+    var localizedTitle: String {
+        switch self {
+        case .all: return Loc.t("全部", "All")
+        case .lossless: return Loc.t("无损", "Lossless")
+        case .hiRes: return "Hi-Res"
+        case .favorites: return Loc.t("我喜欢", "Favorites")
+        }
+    }
 }
 
 enum LibrarySortKey: String, CaseIterable, Identifiable {
@@ -19,6 +28,17 @@ enum LibrarySortKey: String, CaseIterable, Identifiable {
     case playCount = "播放次数"
 
     var id: String { rawValue }
+
+    var localizedTitle: String {
+        switch self {
+        case .title: return Loc.t("标题", "Title")
+        case .artist: return Loc.t("艺术家", "Artist")
+        case .album: return Loc.t("专辑", "Album")
+        case .duration: return Loc.t("时长", "Duration")
+        case .sampleRate: return Loc.t("采样率", "Sample Rate")
+        case .playCount: return Loc.t("播放次数", "Play Count")
+        }
+    }
 }
 
 struct LibraryBrowseView: View {
@@ -61,18 +81,18 @@ struct LibraryBrowseView: View {
 
                 Picker("", selection: $filterMode) {
                     ForEach(LibraryFilterMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        Text(mode.localizedTitle).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 240)
+                .frame(width: 276)
 
                 Picker("", selection: $sortKey) {
                     ForEach(LibrarySortKey.allCases) { k in
-                        Text(k.rawValue).tag(k)
+                        Text(k.localizedTitle).tag(k)
                     }
                 }
-                .frame(width: 104)
+                .frame(width: 124)
 
                 Button {
                     sortAscending.toggle()
@@ -84,19 +104,48 @@ struct LibraryBrowseView: View {
                         .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
+                .help(sortAscending ? Loc.t("升序排列", "Sort Ascending") : Loc.t("降序排列", "Sort Descending"))
 
                 Spacer()
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-                    TextField(Loc.t("搜索曲目、歌手、专辑...", "Search..."), text: $vm.searchQuery)
+                    TextField(Loc.t("搜索歌名、歌手、专辑...", "Search title, artist, album..."), text: $vm.searchQuery)
                         .textFieldStyle(.plain)
                         .frame(width: 170)
+                    if !vm.searchQuery.isEmpty {
+                        Button {
+                            vm.searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Color.white.opacity(0.07))
                 .cornerRadius(8)
+
+                Picker("", selection: $vm.searchMatchMode) {
+                    ForEach(SearchMatchMode.allCases) { mode in
+                        Text(mode.localizedTitle).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 136)
+
+                if !vm.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(Loc.t("匹配 \(displayedTracks.count) 首", "\(displayedTracks.count) found"))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(Color(red: 0.35, green: 0.80, blue: 1.0))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor.opacity(0.16))
+                        .cornerRadius(6)
+                }
 
                 Button(action: onOpenFolder) {
                     Label(Loc.t("添加目录", "Add Folder"), systemImage: "folder.badge.plus")
@@ -161,7 +210,7 @@ struct LibraryBrowseView: View {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(track.title)
                                                 .font(.system(size: 13, weight: isCurrent ? .semibold : .regular))
-                                                .foregroundColor(isCurrent ? Color(red: 0.35, green: 0.82, blue: 1.0) : .white)
+                                                .foregroundColor(isCurrent ? (vm.isLightAppearance ? .accentColor : Color(red: 0.35, green: 0.82, blue: 1.0)) : .primary)
                                                 .lineLimit(1)
                                             Text(track.artist)
                                                 .font(.system(size: 11))
@@ -207,11 +256,11 @@ struct LibraryBrowseView: View {
                             .background(isCurrent ? Color.white.opacity(0.09) : Color.clear)
                             .cornerRadius(8)
                             .contextMenu {
-                                Button(Loc.t("立即播放", "Play Now")) { vm.playTrack(track) }
+                                Button(Loc.t("立即播放", "Play")) { vm.playTrack(track) }
                                 Button(Loc.t("加入播放队列", "Add to Queue")) {
                                     if !vm.playbackQueue.contains(track) { vm.playbackQueue.append(track) }
                                 }
-                                Button(track.isFavorite ? Loc.t("取消喜欢", "Unfavorite") : Loc.t("我喜欢", "Favorite")) {
+                                Button(track.isFavorite ? Loc.t("取消喜欢", "Remove from Favorites") : Loc.t("我喜欢", "Add to Favorites")) {
                                     vm.toggleFavorite(track: track)
                                 }
                                 Divider()
@@ -219,7 +268,7 @@ struct LibraryBrowseView: View {
                                     vm.currentTrack = track
                                     vm.selectedTab = .editor
                                 }
-                                Button(Loc.t("在 Finder 中显示", "Reveal in Finder")) {
+                                Button(Loc.t("在 Finder 中显示", "Show in Finder")) {
                                     NSWorkspace.shared.activateFileViewerSelecting([track.fileURL])
                                 }
                             }

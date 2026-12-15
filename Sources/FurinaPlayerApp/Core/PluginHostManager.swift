@@ -216,6 +216,5 @@ struct AudioUnitParameterSheetView: View {
         }
         .padding(18)
         .frame(minWidth: 400, minHeight: 340)
-        .preferredColorScheme(.dark)
     }
 }

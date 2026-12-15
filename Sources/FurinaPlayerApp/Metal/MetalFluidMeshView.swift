@@ -63,7 +63,7 @@ final class FluidMeshRenderer: NSObject, MTKViewDelegate {
         mtkView.device = dev
         mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.clearColor = MTLClearColor(red: 0.04, green: 0.05, blue: 0.12, alpha: 1.0)
-        mtkView.preferredFramesPerSecond = 30
+        mtkView.preferredFramesPerSecond = 24
 
         do {
             let lib = try dev.makeLibrary(source: fluidMeshShaderSource, options: nil)
@@ -80,22 +80,30 @@ final class FluidMeshRenderer: NSObject, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
-        guard let pipelineState = pipelineState,
-              let descriptor = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable,
-              let cmdBuf = commandQueue.makeCommandBuffer(),
-              let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: descriptor) else {
+        guard !view.isPaused,
+              view.window != nil,
+              view.bounds.width > 1,
+              view.bounds.height > 1 else {
             return
         }
+        autoreleasepool {
+            guard let pipelineState = pipelineState,
+                  let descriptor = view.currentRenderPassDescriptor,
+                  let drawable = view.currentDrawable,
+                  let cmdBuf = commandQueue.makeCommandBuffer(),
+                  let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: descriptor) else {
+                return
+            }
 
-        var t = Float(CACurrentMediaTime() - startTime)
-        encoder.setRenderPipelineState(pipelineState)
-        encoder.setFragmentBytes(&t, length: MemoryLayout<Float>.size, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        encoder.endEncoding()
+            var t = Float(CACurrentMediaTime() - startTime)
+            encoder.setRenderPipelineState(pipelineState)
+            encoder.setFragmentBytes(&t, length: MemoryLayout<Float>.size, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            encoder.endEncoding()
 
-        cmdBuf.present(drawable)
-        cmdBuf.commit()
+            cmdBuf.present(drawable)
+            cmdBuf.commit()
+        }
     }
 }
 
@@ -114,6 +122,14 @@ struct MetalFluidMeshView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: MTKView, coordinator: Coordinator) {
+        nsView.isPaused = true
+        nsView.enableSetNeedsDisplay = true
+        nsView.delegate = nil
+        nsView.releaseDrawables()
+        coordinator.renderer = nil
+    }
 
     final class Coordinator {
         var renderer: FluidMeshRenderer?

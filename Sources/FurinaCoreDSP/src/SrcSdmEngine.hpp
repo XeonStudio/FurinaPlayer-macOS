@@ -137,10 +137,17 @@ private:
     int32_t _stabilityRecoveries = 0;
     double _peakFeedbackState = 0.0;
 
-    // Live audition 4x oversampled reconstruction LPF
+    // Live audition real-time SDM + CIC3 reconstruction engine
     float _liveSr = 48000.0f;
+    int32_t _liveOsr = 128;
+    int32_t _liveWarmupFrames = 0;
     float _prevL = 0.0f;
     float _prevR = 0.0f;
+    std::array<std::array<double, 3>, 2> _liveErr{};
+    std::array<std::array<uint64_t, 3>, 2> _cicInt{};
+    std::array<std::array<uint64_t, 3>, 2> _cicComb{};
+    std::array<float, 2> _liveCompZ1{};
+    std::array<float, 2> _liveCompZ2{};
     StereoBiquad _liveLp1;
     StereoBiquad _liveLp2;
 };

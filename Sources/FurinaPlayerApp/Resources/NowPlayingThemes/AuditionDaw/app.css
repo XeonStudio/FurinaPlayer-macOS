@@ -111,13 +111,13 @@ html, body {
    1. Header & Menu Bar with Center Player Pill
    ========================================================================== */
 .audition-header {
-  height: 38px;
+  height: 40px;
   background: var(--bg-header);
   border-bottom: 1px solid var(--border-color);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 10px;
+  padding: 0 470px 0 10px;
   flex-shrink: 0;
   font-size: 11px;
   position: relative;
@@ -1655,7 +1655,7 @@ html, body {
    lyrics runtime surface covers the full window, so the theme must reserve it.
    ========================================================================== */
 :root {
-  --host-safe-top: 40px;
+  --host-safe-top: 0px;
   --panel-gap: 1px;
   --ui-scale: 1;
 }

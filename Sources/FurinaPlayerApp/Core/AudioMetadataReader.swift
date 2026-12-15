@@ -152,6 +152,7 @@ enum AudioMetadataReader {
         var duration: Double = 0
         var sampleRate: Int = 0
         var artwork: Data?
+        var lyrics: String?
     }
 
     private static func parseFlac(url: URL, includeArtwork: Bool) -> RawMeta {
@@ -191,7 +192,7 @@ enum AudioMetadataReader {
                     }
                 }
             } else if bType == 4, let block = try? fh.read(upToCount: length) {
-                parseVorbisComments(block: block, title: &out.title, artists: &artists, albumArtist: &albumArtist, album: &out.album)
+                parseVorbisComments(block: block, title: &out.title, artists: &artists, albumArtist: &albumArtist, album: &out.album, lyrics: &out.lyrics)
             } else if bType == 6 && includeArtwork, let block = try? fh.read(upToCount: length) {
                 if let (picType, picData) = parseFlacPicture(block: block) {
                     let prio = (picType == 3) ? 0 : (picType == 0 ? 1 : 2)
@@ -224,7 +225,8 @@ enum AudioMetadataReader {
         title: inout String?,
         artists: inout [String],
         albumArtist: inout String?,
-        album: inout String?
+        album: inout String?,
+        lyrics: inout String?
     ) {
         var off = 0
         func readLE32() -> Int? {
@@ -254,11 +256,36 @@ enum AudioMetadataReader {
                     if albumArtist == nil { albumArtist = val }
                 case "ALBUM":
                     if album == nil { album = val }
+                case "LYRICS", "UNSYNCEDLYRICS", "LYRIC", "SYNCEDLYRICS":
+                    if lyrics == nil { lyrics = val }
                 default:
                     break
                 }
             }
         }
+    }
+
+    /// Reads embedded lyrics from FLAC Vorbis comments, ID3v2 USLT frames, or AVURLAsset / iTunes metadata.
+    static func extractEmbeddedLyrics(url: URL) -> String? {
+        let ext = url.pathExtension.lowercased()
+        if ext == "flac" {
+            let flac = parseFlac(url: url, includeArtwork: false)
+            if let lyr = flac.lyrics, !lyr.isEmpty { return lyr }
+        } else if ["mp3", "wav", "aiff", "aif"].contains(ext) {
+            let id3 = parseId3(url: url, includeArtwork: false)
+            if let lyr = id3.lyrics, !lyr.isEmpty { return lyr }
+        }
+        let asset = AVURLAsset(url: url)
+        if let raw = asset.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        for item in asset.metadata(forFormat: .iTunesMetadata) {
+            if item.identifier == .iTunesMetadataLyrics,
+               let v = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                return v
+            }
+        }
+        return nil
     }
 
     private static func parseFlacPicture(block: Data) -> (Int, Data)? {
@@ -344,11 +371,46 @@ enum AudioMetadataReader {
                 if includeArtwork && out.artwork == nil {
                     out.artwork = extractId3Artwork(frameData, isV22: version == 2)
                 }
+            case "USLT", "ULT":
+                if out.lyrics == nil {
+                    out.lyrics = decodeUsltFrame(frameData)
+                }
             default:
                 break
             }
         }
         return out
+    }
+
+    private static func decodeUsltFrame(_ data: Data) -> String? {
+        // USLT format: encoding(1) + language(3) + content_descriptor(null-terminated) + lyrics_text
+        guard data.count > 5 else { return nil }
+        let enc = data[0]
+        var idx = 4 // skip encoding + 3-byte language code
+        if enc == 1 || enc == 2 {
+            while idx + 1 < data.count {
+                if data[idx] == 0 && data[idx + 1] == 0 {
+                    idx += 2
+                    break
+                }
+                idx += 2
+            }
+        } else {
+            while idx < data.count && data[idx] != 0 { idx += 1 }
+            idx += 1
+        }
+        guard idx < data.count else { return nil }
+        let payload = data.subdata(in: idx..<data.count)
+        let str: String?
+        switch enc {
+        case 0: str = String(data: payload, encoding: .isoLatin1)
+        case 1: str = String(data: payload, encoding: .utf16)
+        case 2: str = String(data: payload, encoding: .utf16BigEndian)
+        case 3: str = String(data: payload, encoding: .utf8)
+        default: str = String(data: payload, encoding: .utf8)
+        }
+        let trimmed = str?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0")))
+        return trimmed?.isEmpty == false ? trimmed : nil
     }
 
     private static func decodeId3Text(_ data: Data) -> String? {

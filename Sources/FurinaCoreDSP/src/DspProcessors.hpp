@@ -171,34 +171,132 @@ private:
     float _attackCoeff = 0.95f, _releaseCoeff = 0.998f;
 };
 
+template <size_t MaxDelay>
+struct NeoverbFdnTank {
+    static constexpr size_t kChannels = 4;
+    static constexpr size_t kAllpassCount = 2;
+
+    std::array<std::array<float, MaxDelay>, kChannels> delayBuf{};
+    std::array<size_t, kChannels> delayLen{1000, 1300, 1700, 2100};
+    std::array<size_t, kChannels> writePos{};
+    std::array<float, kChannels> xoLpState{};
+    std::array<float, kChannels> dampState{};
+    std::array<float, kChannels> decayGain{0.75f, 0.75f, 0.75f, 0.75f};
+
+    std::array<std::array<float, 1024>, kAllpassCount> apBufL{};
+    std::array<std::array<float, 1024>, kAllpassCount> apBufR{};
+    std::array<size_t, kAllpassCount> apLenL{179, 283};
+    std::array<size_t, kAllpassCount> apLenR{193, 307};
+    std::array<size_t, kAllpassCount> apPosL{};
+    std::array<size_t, kAllpassCount> apPosR{};
+
+    float xoAlpha = 0.1f;
+    float dampAlpha = 0.4f;
+    float loScale = 1.0f;
+    float hiScale = 1.0f;
+    float diffusionGain = 0.4f;
+    float attackEnv = 0.0f;
+    float attackCoeff = 0.99f;
+    float attackDepth = 0.0f;
+
+    void reset() noexcept;
+    void configure(
+        float sampleRate,
+        float spaceSeconds,
+        int32_t tankType,
+        float sizeParam,
+        float diffusionPct,
+        float attackPct,
+        float crossoverHz,
+        float hiLoBalance,
+        float dampingHz,
+        const std::array<size_t, kChannels>& baseDelays,
+        const std::array<size_t, kAllpassCount>& baseApL,
+        const std::array<size_t, kAllpassCount>& baseApR
+    ) noexcept;
+    void processSample(float inL, float inR, const std::array<float, kChannels>& modSamples, float& outL, float& outR) noexcept;
+};
+
 class NeoverbProcessor {
 public:
     void configure(float sampleRate, float roomSize, float damping, float mix) noexcept;
+    void configure(float sampleRate, const FurinaNeoverbConfig& cfg) noexcept;
     void reset() noexcept;
     void process(float* interleavedLR, int32_t frameCount) noexcept;
 
+    static void configureParametricBiquad(StereoBiquad& biquad, float sampleRate, const FurinaParametricBand& band) noexcept;
+
 private:
-    static constexpr size_t kNumCombs = 4;
-    static constexpr size_t kNumAllpass = 2;
-    std::array<std::array<float, 2048>, kNumCombs> _combBufL{};
-    std::array<std::array<float, 2048>, kNumCombs> _combBufR{};
-    std::array<size_t, kNumCombs> _combLenL{1116, 1188, 1277, 1356};
-    std::array<size_t, kNumCombs> _combLenR{1139, 1211, 1300, 1379};
-    std::array<size_t, kNumCombs> _combPosL{};
-    std::array<size_t, kNumCombs> _combPosR{};
-    std::array<float, kNumCombs> _combFilterL{};
-    std::array<float, kNumCombs> _combFilterR{};
+    static constexpr size_t kPreDelayMaxFrames = 24000;
+    static constexpr size_t kErMaxFrames = 16384;
+    static constexpr size_t kNumErTaps = 8;
+    static constexpr size_t kErApCount = 2;
+    static constexpr size_t kPlateMaxDelay = 8192;
+    static constexpr size_t kHallMaxDelay = 16384;
 
-    std::array<std::array<float, 1024>, kNumAllpass> _apBufL{};
-    std::array<std::array<float, 1024>, kNumAllpass> _apBufR{};
-    std::array<size_t, kNumAllpass> _apLenL{556, 441};
-    std::array<size_t, kNumAllpass> _apLenR{579, 464};
-    std::array<size_t, kNumAllpass> _apPosL{};
-    std::array<size_t, kNumAllpass> _apPosR{};
+    std::array<float, kPreDelayMaxFrames> _preDelayBufL{};
+    std::array<float, kPreDelayMaxFrames> _preDelayBufR{};
+    size_t _preDelayWritePos = 0;
+    size_t _preDelayFrames = 960;
 
-    float _feedback = 0.78f;
-    float _damp = 0.35f;
-    float _mix = 0.18f;
+    std::array<float, kErMaxFrames> _erBufL{};
+    std::array<float, kErMaxFrames> _erBufR{};
+    size_t _erWritePos = 0;
+    std::array<size_t, kNumErTaps> _erTapOffsetL{};
+    std::array<size_t, kNumErTaps> _erTapOffsetR{};
+    std::array<float, kNumErTaps> _erTapGainL{};
+    std::array<float, kNumErTaps> _erTapGainR{};
+    std::array<std::array<float, 1024>, kErApCount> _erApBufL{};
+    std::array<std::array<float, 1024>, kErApCount> _erApBufR{};
+    std::array<size_t, kErApCount> _erApLenL{142, 379};
+    std::array<size_t, kErApCount> _erApLenR{157, 401};
+    std::array<size_t, kErApCount> _erApPosL{};
+    std::array<size_t, kErApCount> _erApPosR{};
+    float _erDiffusionGain = 0.5f;
+    StereoBiquad _erLowpass{};
+
+    NeoverbFdnTank<kPlateMaxDelay> _plateTank{};
+    NeoverbFdnTank<kHallMaxDelay> _hallTank{};
+
+    std::array<StereoBiquad, 3> _preEqFilters{};
+    std::array<bool, 3> _preEqActive{};
+    bool _preEqEnabled = false;
+
+    std::array<StereoBiquad, 3> _reverbEqFilters{};
+    std::array<bool, 3> _reverbEqActive{};
+    bool _reverbEqEnabled = false;
+
+    StereoBiquad _autoCutHpf{};
+    StereoBiquad _autoCutMudDip{};
+    bool _autoCutEnabled = false;
+
+    float _wRefl = 0.55f;
+    float _wPlate = 0.225f;
+    float _wHall = 0.225f;
+
+    int32_t _modMode = 0;
+    float _modPhase = 0.0f;
+    float _modPhaseInc = 0.0f;
+    float _modDepthSamples = 0.0f;
+    uint32_t _rngState = 0x12345678u;
+    std::array<float, 4> _modRandTarget{};
+    std::array<float, 4> _modRandSmooth{};
+    float _modRandAlpha = 0.001f;
+
+    float _smoothAmount = 0.8f;
+    float _smoothEnv = 0.0f;
+    float _smoothAttackCoeff = 0.99f;
+    float _smoothReleaseCoeff = 0.999f;
+
+    bool _unmaskEnabled = false;
+    float _unmaskAmount = 0.0f;
+    float _unmaskEnv = 0.0f;
+    float _unmaskAttackCoeff = 0.99f;
+    float _unmaskReleaseCoeff = 0.9995f;
+
+    float _dryGain = 0.85f;
+    float _wetGain = 0.30f;
+    float _levelGain = 1.0f;
 };
 
 } // namespace furina

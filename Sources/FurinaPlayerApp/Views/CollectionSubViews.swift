@@ -4,32 +4,100 @@ import AppKit
 struct AlbumsView: View {
     @ObservedObject var vm: PlayerViewModel
 
-    private var albumGroups: [(album: String, artist: String, tracks: [TrackItem])] {
+    private var albumGroups: [(album: String, artist: String, tracks: [TrackItem], matchedTracks: [TrackItem])] {
+        let q = vm.albumSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let grouped = Dictionary(grouping: vm.tracks, by: { $0.album })
-        return grouped.map { (key, list) in
-            (album: key, artist: list.first?.artist ?? "Unknown", tracks: list)
-        }.sorted { $0.album.localizedCaseInsensitiveCompare($1.album) == .orderedAscending }
+        let sorted = grouped.map { (key, list) in
+            let sortedTracks = list.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            let matched = q.isEmpty
+                ? sortedTracks
+                : sortedTracks.filter { PlayerViewModel.matchesTrackSearch($0, query: q, mode: vm.albumSearchMatchMode) }
+            return (album: key, artist: sortedTracks.first?.artist ?? "Unknown", tracks: sortedTracks, matchedTracks: matched)
+        }
+        let filtered: [(album: String, artist: String, tracks: [TrackItem], matchedTracks: [TrackItem])]
+        if q.isEmpty {
+            filtered = sorted
+        } else {
+            filtered = sorted.filter { !$0.matchedTracks.isEmpty }
+        }
+        return filtered.sorted { $0.album.localizedCaseInsensitiveCompare($1.album) == .orderedAscending }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            pageHeader(title: Loc.t("专辑", "Albums"), subtitle: "\(albumGroups.count) " + Loc.t("张专辑", "Albums"))
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Loc.t("专辑", "Albums"))
+                        .font(.system(size: 20, weight: .bold))
+                    Text(
+                        vm.albumSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? Loc.t("\(albumGroups.count) 张专辑", "\(albumGroups.count) albums")
+                            : Loc.t("匹配 \(albumGroups.count) 张专辑", "\(albumGroups.count) albums matched")
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                }
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                    TextField(Loc.t("搜索专辑名、歌手或歌名...", "Search albums, artists, or songs..."), text: $vm.albumSearchQuery)
+                        .textFieldStyle(.plain)
+                        .frame(width: 210)
+                    if !vm.albumSearchQuery.isEmpty {
+                        Button {
+                            vm.albumSearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.07))
+                .cornerRadius(8)
+
+                Picker("", selection: $vm.albumSearchMatchMode) {
+                    ForEach(SearchMatchMode.allCases) { mode in
+                        Text(mode.localizedTitle).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 140)
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
+
             Divider().background(Color.white.opacity(0.08))
 
             ScrollView {
                 if albumGroups.isEmpty {
-                    emptyPlaceholder(icon: "opticaldisc", text: Loc.t("暂无专辑，请先扫描曲库目录", "No albums yet"))
+                    emptyPlaceholder(
+                        icon: "opticaldisc",
+                        text: vm.albumSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? Loc.t("暂无专辑，请先扫描曲库目录", "No albums yet")
+                            : Loc.t("未找到匹配的专辑或歌手/歌曲", "No matching albums found")
+                    )
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 168), spacing: 16)], spacing: 18) {
                         ForEach(albumGroups, id: \.album) { group in
+                            let playTarget = group.matchedTracks.first ?? group.tracks.first
                             Button {
-                                if let first = group.tracks.first {
+                                if let first = playTarget {
                                     vm.playbackQueue = group.tracks
                                     vm.playTrack(first)
                                 }
                             } label: {
                                 VStack(alignment: .leading, spacing: 8) {
                                     CoverTileView(track: group.tracks.first, artwork: group.tracks.first.flatMap { vm.artworkCache[$0.id] }, size: 152)
+                                        .onAppear {
+                                            if let rep = group.tracks.first { vm.preloadArtwork(for: rep) }
+                                        }
                                     Text(group.album)
                                         .font(.system(size: 13, weight: .semibold))
                                         .lineLimit(1)
@@ -37,6 +105,13 @@ struct AlbumsView: View {
                                         .font(.system(size: 11))
                                         .foregroundColor(.secondary)
                                         .lineLimit(1)
+                                    if !vm.albumSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                       let hit = group.matchedTracks.first {
+                                        Text(Loc.t("命中：\(hit.title)", "Match: \(hit.title)"))
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundColor(Color(red: 0.35, green: 0.80, blue: 1.0))
+                                            .lineLimit(1)
+                                    }
                                 }
                                 .padding(10)
                                 .background(Color.white.opacity(0.05))
@@ -60,7 +135,7 @@ struct ArtistsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            pageHeader(title: Loc.t("艺术家", "Artists"), subtitle: "\(vm.artistRankings.count) " + Loc.t("位艺人", "Artists"))
+            pageHeader(title: Loc.t("艺术家", "Artists"), subtitle: Loc.t("\(vm.artistRankings.count) 位艺人", "\(vm.artistRankings.count) artists"))
             Divider().background(Color.white.opacity(0.08))
 
             ScrollView {
@@ -125,7 +200,7 @@ struct FoldersView: View {
                     .fixedSize(horizontal: true, vertical: false)
 
                 Picker("", selection: $folderViewMode) {
-                    Text(Loc.t("文件夹墙", "Wall")).tag(0)
+                    Text(Loc.t("文件夹墙", "Grid")).tag(0)
                     Text(Loc.t("目录树", "List")).tag(1)
                 }
                 .pickerStyle(.segmented)
@@ -220,7 +295,7 @@ struct FoldersView: View {
                                     vm.importFolders([URL(fileURLWithPath: path)])
                                 }
                                 .buttonStyle(.bordered).controlSize(.small)
-                                Button(Loc.t("在 Finder 打开", "Reveal")) {
+                                Button(Loc.t("在 Finder 打开", "Show in Finder")) {
                                     NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
                                 }
                                 .buttonStyle(.bordered).controlSize(.small)
@@ -251,11 +326,23 @@ struct QueuePageView: View {
                     .font(.system(size: 20, weight: .bold))
                     .fixedSize(horizontal: true, vertical: false)
 
-                Toggle(Loc.t("随机顺序", "Shuffle"), isOn: $vm.isShuffleEnabled)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+                Button {
+                    vm.cyclePlaybackMode()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: vm.playbackMode.sfSymbol)
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(vm.playbackMode.localizedTitle)
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
 
-                Toggle(Loc.t("同专辑无缝衔接", "Seamless"), isOn: $seamlessMode)
+                Toggle(Loc.t("同专辑无缝衔接", "Gapless Album"), isOn: $seamlessMode)
                     .toggleStyle(.switch)
                     .controlSize(.small)
 
@@ -319,7 +406,7 @@ struct QueuePageView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)
                         .font(.system(size: 13, weight: current ? .semibold : .regular))
-                        .foregroundColor(current ? Color(red: 0.35, green: 0.8, blue: 1.0) : .white)
+                        .foregroundColor(current ? (vm.isLightAppearance ? .accentColor : Color(red: 0.35, green: 0.8, blue: 1.0)) : .primary)
                     Text("\(track.artist) • \(track.album)")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
@@ -331,17 +418,19 @@ struct QueuePageView: View {
             Text("\(track.format) • \(track.sampleRate / 1000)k")
                 .font(.system(size: 10, design: .monospaced))
                 .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(Color.white.opacity(0.08)).cornerRadius(4)
+                .background(vm.isLightAppearance ? Color.black.opacity(0.06) : Color.white.opacity(0.08)).cornerRadius(4)
 
             Button("↑") {
                 if idx > 0 { vm.playbackQueue.swapAt(idx, idx - 1) }
             }
             .buttonStyle(.bordered).controlSize(.mini).disabled(idx == 0)
+            .help(Loc.t("上移", "Move Up"))
 
             Button("↓") {
                 if idx + 1 < vm.playbackQueue.count { vm.playbackQueue.swapAt(idx, idx + 1) }
             }
             .buttonStyle(.bordered).controlSize(.mini).disabled(idx + 1 >= vm.playbackQueue.count)
+            .help(Loc.t("下移", "Move Down"))
 
             Button {
                 vm.playbackQueue.removeAll { $0.id == track.id }
@@ -374,9 +463,9 @@ struct HistoryView: View {
                     // ECHO-style 4-card History Dashboard
                     HStack(spacing: 12) {
                         historyStatCard(title: Loc.t("统计播放", "Total Plays"), value: "\(vm.playHistory.count)", icon: "play.circle")
-                        historyStatCard(title: Loc.t("累计时长", "Total Time"), value: "\(totalMinutes) 分钟", icon: "clock")
+                        historyStatCard(title: Loc.t("累计时长", "Total Time"), value: Loc.t("\(totalMinutes) 分钟", "\(totalMinutes) min"), icon: "clock")
                         historyStatCard(title: Loc.t("最常听艺人", "Top Artist"), value: vm.artistRankings.first?.artist ?? "—", icon: "person.wave.2")
-                        historyStatCard(title: Loc.t("本周回声", "Weekly Plays"), value: "\(vm.weeklyEcho.trackPlaysCount) 首", icon: "waveform")
+                        historyStatCard(title: Loc.t("本周回声", "Weekly Plays"), value: Loc.t("\(vm.weeklyEcho.trackPlaysCount) 首", "\(vm.weeklyEcho.trackPlaysCount) tracks"), icon: "waveform")
                     }
 
                     if vm.playHistory.isEmpty {
@@ -450,7 +539,7 @@ struct FavoritesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            pageHeader(title: Loc.t("我喜欢", "Favorites"), subtitle: "\(favTracks.count) " + Loc.t("首收藏曲目", "tracks"))
+            pageHeader(title: Loc.t("我喜欢", "Favorites"), subtitle: Loc.t("\(favTracks.count) 首收藏曲目", "\(favTracks.count) tracks"))
             Divider().background(Color.white.opacity(0.08))
 
             ScrollView {

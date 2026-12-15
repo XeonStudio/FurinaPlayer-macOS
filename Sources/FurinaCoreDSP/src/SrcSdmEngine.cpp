@@ -311,40 +311,40 @@ struct SdmQualitySpec {
 
 SdmQualitySpec qualitySpecFor(int32_t q) {
     switch (q) {
-        case 0: return {3, 1.50, 0.96, 3.25, 3.0, 5e-4, "echo-sdm-ntf3-safe-v5", "ECHO SDM NTF3 Safe", false, false};
-        case 1: return {6, 1.65, 0.94, 3.50, 4.5, 2e-4, "echo-sdm-ntf6-hifi-v5", "ECHO SDM NTF6 HiFi", false, false};
-        case 2: return {7, 1.60, 0.92, 3.75, 4.5, 1.5e-4, "echo-sdm-ntf7-reference-v5", "ECHO SDM NTF7 Reference", false, false};
-        case 3: return {8, 1.65, 0.90, 4.00, 6.0, 1e-4, "echo-sdm-ntf8-insane-v5", "ECHO SDM NTF8 Insane", false, false};
-        case 4: return {7, 1.60, 0.92, 3.75, 3.5, 1.5e-4, "echo-sdm-ntf7-adaptive-v5", "ECHO SDM NTF7 Adaptive", true, true};
-        case 5: return {7, 1.60, 0.92, 3.75, 3.5, 1.5e-4, "echo-sdm-ntf7-adaptive-light-v5", "ECHO SDM NTF7 Adaptive Light", true, false};
-        case 6: return {7, 1.60, 0.92, 3.75, 3.5, 1.5e-4, "echo-sdm-ntf7-adaptive-super-v5", "ECHO SDM NTF7 Adaptive Super", true, true};
-        default: return {7, 1.60, 0.92, 3.75, 4.5, 1.5e-4, "echo-sdm-ntf7-reference-ec-v5", "ECHO SDM NTF7 Reference EC", false, true};
+        case 0: return {3, 1.50, 0.96, 3.25, 3.0, 5e-4, "furinaplayer-sdm-ntf3-safe-v5", "FurinaPlayer SDM NTF3 Safe", false, false};
+        case 1: return {6, 1.65, 0.94, 3.50, 4.5, 2e-4, "furinaplayer-sdm-ntf6-hifi-v5", "FurinaPlayer SDM NTF6 HiFi", false, false};
+        case 2: return {7, 1.60, 0.92, 3.75, 4.5, 1.5e-4, "furinaplayer-sdm-ntf7-reference-v5", "FurinaPlayer SDM NTF7 Reference", false, false};
+        case 3: return {8, 1.65, 0.90, 4.00, 6.0, 1e-4, "furinaplayer-sdm-ntf8-insane-v5", "FurinaPlayer SDM NTF8 Insane", false, false};
+        case 4: return {7, 1.60, 0.92, 3.75, 3.5, 1.5e-4, "furinaplayer-sdm-ntf7-adaptive-v5", "FurinaPlayer SDM NTF7 Adaptive", true, true};
+        case 5: return {7, 1.60, 0.92, 3.75, 3.5, 1.5e-4, "furinaplayer-sdm-ntf7-adaptive-light-v5", "FurinaPlayer SDM NTF7 Adaptive Light", true, false};
+        case 6: return {7, 1.60, 0.92, 3.75, 3.5, 1.5e-4, "furinaplayer-sdm-ntf7-adaptive-super-v5", "FurinaPlayer SDM NTF7 Adaptive Super", true, true};
+        default: return {7, 1.60, 0.92, 3.75, 4.5, 1.5e-4, "furinaplayer-sdm-ntf7-reference-ec-v5", "FurinaPlayer SDM NTF7 Reference EC", false, true};
     }
 }
 } // namespace
 
 // ============================================================================
-// SRC Catalog (16 Calibrated ECHO Profiles)
+// SRC Catalog (16 Calibrated FurinaPlayer Profiles)
 // ============================================================================
 
 const std::vector<SrcProfileSpec>& getSrcProfileCatalog() {
     static const std::vector<SrcProfileSpec> kCatalog = {
-        {"echo-gauss-long", "ECHO Gauss Long", "Gaussian", "高阶高斯窗线性相位，阻带深且无预振铃音染，默认推荐。", SrcWindowType::Gaussian, SrcPhaseType::Linear, 1023, 145.0f, 0.050f, 0.965f, 3.20f},
-        {"echo-gauss-short", "ECHO Gauss Short", "Gaussian", "轻量高斯线性相位，低群延迟与温暖流畅听感。", SrcWindowType::Gaussian, SrcPhaseType::Linear, 767, 138.0f, 0.060f, 0.960f, 2.90f},
-        {"echo-gauss-xla", "ECHO Gauss XLA", "Gaussian", "超长高阶高斯线性相位，平滑高频延伸。", SrcWindowType::Gaussian, SrcPhaseType::Linear, 2047, 165.0f, 0.035f, 0.955f, 3.60f},
-        {"echo-hb", "ECHO Halfband", "Halfband", "高效多相半带线性相位，天然契合 2x/4x/8x 级联。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 255, 120.0f, 0.080f, 1.000f, 12.0f},
-        {"echo-sinc-m", "ECHO Sinc M", "PolySinc", "中阶凯撒窗多相 Sinc，低互调失真与全平直通带。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 511, 125.0f, 0.062f, 0.985f, 10.5f},
-        {"echo-sinc-long", "ECHO Sinc Long", "PolySinc", "长阶凯撒多相 Sinc，群延迟严格恒定。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 1023, 145.0f, 0.048f, 0.995f, 13.0f},
-        {"echo-sinc-xla", "ECHO Sinc XLA", "PolySinc", "母带级超长凯撒 Sinc，保留全带宽空间空气感。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 2047, 165.0f, 0.034f, 1.000f, 15.5f},
-        {"echo-steep-short", "ECHO Steep Short", "Steep", "短阶 Blackman-Harris 陡峭砖墙滤波，轻量低耗时。", SrcWindowType::BlackmanHarris, SrcPhaseType::Linear, 511, 135.0f, 0.065f, 0.990f, 0.0f},
-        {"echo-steep-long", "ECHO Steep Long", "Steep", "150 dB 陡峭砖墙滤波，深度隔绝超声镜像混叠。", SrcWindowType::BlackmanHarris, SrcPhaseType::Linear, 1023, 150.0f, 0.045f, 1.000f, 0.0f},
-        {"echo-steep-xla", "ECHO Steep XLA", "Steep", "旗舰超长陡峭砖墙滤波，过渡带极窄。", SrcWindowType::BlackmanHarris, SrcPhaseType::Linear, 2047, 170.0f, 0.032f, 1.000f, 0.0f},
-        {"echo-minring-lp", "ECHO MinRing LP", "MinRing", "轻量最小相位抗振铃，打击与拨弦起音敏捷。", SrcWindowType::Kaiser, SrcPhaseType::Minimum, 767, 135.0f, 0.055f, 0.940f, 11.0f},
-        {"echo-minring-mp", "ECHO MinRing MP", "MinRing", "经典最小相位抗振铃，零前振铃能量聚焦。", SrcWindowType::Kaiser, SrcPhaseType::Minimum, 1023, 145.0f, 0.048f, 0.930f, 12.5f},
-        {"echo-minring-extreme", "ECHO MinRing Extreme", "MinRing", "终极抗振铃最小相位 (β=17)，极深阻带兼零前振铃。", SrcWindowType::Kaiser, SrcPhaseType::Minimum, 3071, 178.0f, 0.026f, 0.915f, 17.0f},
-        {"echo-apod-fast", "ECHO Apodizing Fast", "Apodizing", "轻量切趾滤波，柔化前期数码录音硬刺边缘。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 767, 132.0f, 0.070f, 0.900f, 11.5f},
-        {"echo-apod-gauss", "ECHO Apodizing Gauss", "Apodizing", "高斯切趾线性相位，消除砖墙谐波刺激感。", SrcWindowType::Gaussian, SrcPhaseType::Linear, 1535, 152.0f, 0.058f, 0.860f, 3.70f},
-        {"echo-apod-extreme", "ECHO Apodizing Extreme", "Apodizing", "终极最小相位切趾，彻底消除前置振铃污染。", SrcWindowType::Kaiser, SrcPhaseType::Minimum, 4095, 190.0f, 0.030f, 0.835f, 18.0f}
+        {"furinaplayer-gauss-long", "FurinaPlayer Gauss Long", "Gaussian", "高阶高斯窗线性相位，阻带深且无预振铃音染，默认推荐。", SrcWindowType::Gaussian, SrcPhaseType::Linear, 1023, 145.0f, 0.050f, 0.965f, 3.20f},
+        {"furinaplayer-gauss-short", "FurinaPlayer Gauss Short", "Gaussian", "轻量高斯线性相位，低群延迟与温暖流畅听感。", SrcWindowType::Gaussian, SrcPhaseType::Linear, 767, 138.0f, 0.060f, 0.960f, 2.90f},
+        {"furinaplayer-gauss-xla", "FurinaPlayer Gauss XLA", "Gaussian", "超长高阶高斯线性相位，平滑高频延伸。", SrcWindowType::Gaussian, SrcPhaseType::Linear, 2047, 165.0f, 0.035f, 0.955f, 3.60f},
+        {"furinaplayer-hb", "FurinaPlayer Halfband", "Halfband", "高效多相半带线性相位，天然契合 2x/4x/8x 级联。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 255, 120.0f, 0.080f, 1.000f, 12.0f},
+        {"furinaplayer-sinc-m", "FurinaPlayer Sinc M", "PolySinc", "中阶凯撒窗多相 Sinc，低互调失真与全平直通带。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 511, 125.0f, 0.062f, 0.985f, 10.5f},
+        {"furinaplayer-sinc-long", "FurinaPlayer Sinc Long", "PolySinc", "长阶凯撒多相 Sinc，群延迟严格恒定。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 1023, 145.0f, 0.048f, 0.995f, 13.0f},
+        {"furinaplayer-sinc-xla", "FurinaPlayer Sinc XLA", "PolySinc", "母带级超长凯撒 Sinc，保留全带宽空间空气感。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 2047, 165.0f, 0.034f, 1.000f, 15.5f},
+        {"furinaplayer-steep-short", "FurinaPlayer Steep Short", "Steep", "短阶 Blackman-Harris 陡峭砖墙滤波，轻量低耗时。", SrcWindowType::BlackmanHarris, SrcPhaseType::Linear, 511, 135.0f, 0.065f, 0.990f, 0.0f},
+        {"furinaplayer-steep-long", "FurinaPlayer Steep Long", "Steep", "150 dB 陡峭砖墙滤波，深度隔绝超声镜像混叠。", SrcWindowType::BlackmanHarris, SrcPhaseType::Linear, 1023, 150.0f, 0.045f, 1.000f, 0.0f},
+        {"furinaplayer-steep-xla", "FurinaPlayer Steep XLA", "Steep", "旗舰超长陡峭砖墙滤波，过渡带极窄。", SrcWindowType::BlackmanHarris, SrcPhaseType::Linear, 2047, 170.0f, 0.032f, 1.000f, 0.0f},
+        {"furinaplayer-minring-lp", "FurinaPlayer MinRing LP", "MinRing", "轻量最小相位抗振铃，打击与拨弦起音敏捷。", SrcWindowType::Kaiser, SrcPhaseType::Minimum, 767, 135.0f, 0.055f, 0.940f, 11.0f},
+        {"furinaplayer-minring-mp", "FurinaPlayer MinRing MP", "MinRing", "经典最小相位抗振铃，零前振铃能量聚焦。", SrcWindowType::Kaiser, SrcPhaseType::Minimum, 1023, 145.0f, 0.048f, 0.930f, 12.5f},
+        {"furinaplayer-minring-extreme", "FurinaPlayer MinRing Extreme", "MinRing", "终极抗振铃最小相位 (β=17)，极深阻带兼零前振铃。", SrcWindowType::Kaiser, SrcPhaseType::Minimum, 3071, 178.0f, 0.026f, 0.915f, 17.0f},
+        {"furinaplayer-apod-fast", "FurinaPlayer Apodizing Fast", "Apodizing", "轻量切趾滤波，柔化前期数码录音硬刺边缘。", SrcWindowType::Kaiser, SrcPhaseType::Linear, 767, 132.0f, 0.070f, 0.900f, 11.5f},
+        {"furinaplayer-apod-gauss", "FurinaPlayer Apodizing Gauss", "Apodizing", "高斯切趾线性相位，消除砖墙谐波刺激感。", SrcWindowType::Gaussian, SrcPhaseType::Linear, 1535, 152.0f, 0.058f, 0.860f, 3.70f},
+        {"furinaplayer-apod-extreme", "FurinaPlayer Apodizing Extreme", "Apodizing", "终极最小相位切趾，彻底消除前置振铃污染。", SrcWindowType::Kaiser, SrcPhaseType::Minimum, 4095, 190.0f, 0.030f, 0.835f, 18.0f}
     };
     return kCatalog;
 }
@@ -752,16 +752,33 @@ void SdmModulatorProcessor::rebuildCoefficients(
 }
 
 void SdmModulatorProcessor::configure(const FurinaDspConfig& cfg, float activeSampleRate) noexcept {
+    const int32_t prevProfile = _soundProfile;
     _soundProfile = cfg.sdmSoundProfile;
     _dsd512PreMod = cfg.sdmDsd512PreMod;
     const double baseSr = (static_cast<int>(activeSampleRate) % 48000 == 0) ? 48000.0 : 44100.0;
     rebuildCoefficients(cfg.sdmQualityProfile, cfg.sdmOrder, cfg.sdmTargetDsdRate, cfg.sdmExtraLoopMode, baseSr);
 
-    if (std::fabs(_liveSr - activeSampleRate) > 1.0f) {
-        _liveSr = std::max(activeSampleRate, 8000.0f);
-        const float lpCut = std::min(_liveSr * 0.44f, 20000.0f);
-        _liveLp1.setLowPass(_liveSr, lpCut, 0.707f);
-        _liveLp2.setLowPass(_liveSr, lpCut, 0.707f);
+    const float clampedSr = std::max(activeSampleRate, 8000.0f);
+    if (std::fabs(_liveSr - clampedSr) > 1.0f || prevProfile != _soundProfile) {
+        if (std::fabs(_liveSr - clampedSr) > 1.0f) {
+            _liveSr = clampedSr;
+            if (_liveSr <= 50000.0f) _liveOsr = 128;
+            else if (_liveSr <= 100000.0f) _liveOsr = 64;
+            else if (_liveSr <= 200000.0f) _liveOsr = 32;
+            else _liveOsr = 16;
+            for (auto& e : _liveErr) e.fill(0.0);
+            for (auto& c : _cicInt) c.fill(0);
+            for (auto& c : _cicComb) c.fill(0);
+            _liveCompZ1.fill(0.0f);
+            _liveCompZ2.fill(0.0f);
+            _liveWarmupFrames = 0;
+        }
+        // Reconstruction low-pass filters after CIC3:
+        // Stage 1: gentle droop compensation resonance near 0.42*fs; Stage 2: analog rolloff
+        const bool softFilter = (_soundProfile == 1 || _soundProfile == 2);
+        const float lpCut = std::min(_liveSr * (softFilter ? 0.39f : 0.43f), softFilter ? 18500.0f : 20500.0f);
+        _liveLp1.setLowPass(_liveSr, lpCut, 0.541196f);
+        _liveLp2.setLowPass(_liveSr, lpCut, softFilter ? 0.90f : 1.306563f);
     }
 }
 
@@ -771,6 +788,12 @@ void SdmModulatorProcessor::reset() noexcept {
     for (auto& s : _states) s.fill(0.0);
     _envelope.fill(0.0);
     _prevL = _prevR = 0.0f;
+    _liveWarmupFrames = 0;
+    for (auto& e : _liveErr) e.fill(0.0);
+    for (auto& c : _cicInt) c.fill(0);
+    for (auto& c : _cicComb) c.fill(0);
+    _liveCompZ1.fill(0.0f);
+    _liveCompZ2.fill(0.0f);
     _liveLp1.reset();
     _liveLp2.reset();
 }
@@ -891,31 +914,112 @@ int SdmModulatorProcessor::modulateSample(double inputSample, int channel) noexc
 
 void SdmModulatorProcessor::processLiveAudition(float* interleavedLR, int32_t frameCount) noexcept {
     if (!interleavedLR || frameCount <= 0) return;
-    // Apply headroom and run 8x oversampled internal SDM loop + boxcar/LPF analog DAC reconstruction
-    const float hrLin = dbToLinear(-static_cast<float>(_recommendedHeadroomDb));
-    constexpr int kSubSteps = 8;
-    const float invSub = 1.0f / static_cast<float>(kSubSteps);
+    // Unconditionally-stable 3rd-order Lee NTF (fc=0.05*fs_osr, ||H||_inf=1.37) +
+    // exact modular uint64 CIC3 decimator + inverse-sinc droop compensation + 4-pole LPF.
+    // Input is safely scaled into the linear modulation window (-0.45..+0.45) and restored
+    // back to unity loudness after CIC3 reconstruction so bypass switching never drops gain or pops.
+    static constexpr double kNtfA[3] = { -2.374094743709352, 1.9293556690912153, -0.5320753683120918 };
+    static constexpr double kNtfC[3] = { kNtfA[0] + 3.0, kNtfA[1] - 3.0, kNtfA[2] + 1.0 };
+
+    const int osr = std::clamp(_liveOsr, 16, 128);
+    const double invOsr = 1.0 / static_cast<double>(osr);
+    const double modScale = 0.45;
+    const double invCicGain = 1.0 / (static_cast<double>(osr) * static_cast<double>(osr) * static_cast<double>(osr) * modScale);
+    const double ditherScale = (_extraLoopMode == 3) ? 0.0 : 2.0e-4;
+    const bool warmVintage = (_soundProfile == 3);
 
     for (int32_t i = 0; i < frameCount; ++i) {
-        const float targetL = interleavedLR[i * 2] * hrLin;
-        const float targetR = interleavedLR[i * 2 + 1] * hrLin;
-        float accL = 0.0f, accR = 0.0f;
-        for (int s = 1; s <= kSubSteps; ++s) {
-            const float alpha = static_cast<float>(s) * invSub;
-            const double inL = static_cast<double>(_prevL + (targetL - _prevL) * alpha);
-            const double inR = static_cast<double>(_prevR + (targetR - _prevR) * alpha);
-            accL += static_cast<float>(modulateSample(inL, 0));
-            accR += static_cast<float>(modulateSample(inR, 1));
-        }
-        _prevL = targetL;
-        _prevR = targetR;
+        const float dryL = interleavedLR[i * 2];
+        const float dryR = interleavedLR[i * 2 + 1];
 
-        float recL = accL * invSub;
-        float recR = accR * invSub;
+        // Softly compress extreme > 0 dBFS peaks only beyond 0.98 so modulator never saturates
+        auto prepareInput = [&](float x) -> double {
+            double xd = static_cast<double>(x);
+            if (warmVintage) {
+                xd += 0.005 * xd * xd * (xd >= 0.0 ? 1.0 : -1.0);
+            }
+            const double absX = std::fabs(xd);
+            if (absX > 0.98) {
+                xd = (xd >= 0.0 ? 1.0 : -1.0) * (0.98 + 0.06 * std::tanh((absX - 0.98) * 8.0));
+            }
+            return xd * modScale;
+        };
+
+        const double targetL = prepareInput(dryL);
+        const double targetR = prepareInput(dryR);
+        const double startL = static_cast<double>(_prevL);
+        const double startR = static_cast<double>(_prevR);
+
+        auto stepChannel = [&](int ch, double startVal, double endVal) -> float {
+            double* err = _liveErr[static_cast<size_t>(ch)].data();
+            uint64_t* integ = _cicInt[static_cast<size_t>(ch)].data();
+            uint64_t* comb = _cicComb[static_cast<size_t>(ch)].data();
+
+            for (int s = 1; s <= osr; ++s) {
+                const double alpha = static_cast<double>(s) * invOsr;
+                const double xin = startVal + (endVal - startVal) * alpha;
+                const double fb = kNtfC[0] * err[0] + kNtfC[1] * err[1] + kNtfC[2] * err[2];
+                const double u = xin - fb;
+                double d = 0.0;
+                if (ditherScale > 0.0) {
+                    _rng = _rng * 1664525u + 1013904223u;
+                    const double r1 = static_cast<double>(_rng >> 16) / 65536.0 - 0.5;
+                    _rng = _rng * 1664525u + 1013904223u;
+                    const double r2 = static_cast<double>(_rng >> 16) / 65536.0 - 0.5;
+                    d = (r1 + r2) * ditherScale;
+                }
+                const int64_t bit = (u + d) >= 0.0 ? 1 : -1;
+                const double qErr = static_cast<double>(bit) - u;
+                double v0 = qErr - kNtfA[0] * err[0] - kNtfA[1] * err[1] - kNtfA[2] * err[2];
+                // Soft numerical guardrail (natural max excursion is ~16; clamp at 64 without resetting state)
+                v0 = std::clamp(v0, -64.0, 64.0);
+                err[2] = err[1];
+                err[1] = err[0];
+                err[0] = v0;
+
+                const uint64_t uBit = static_cast<uint64_t>(bit);
+                integ[0] += uBit;
+                integ[1] += integ[0];
+                integ[2] += integ[1];
+            }
+
+            // Two's-complement unsigned modulo comb difference (guaranteed glitch-free indefinitely)
+            const uint64_t x0 = integ[2];
+            const uint64_t d1 = x0 - comb[0]; comb[0] = x0;
+            const uint64_t d2 = d1 - comb[1]; comb[1] = d1;
+            const uint64_t d3 = d2 - comb[2]; comb[2] = d2;
+            const int64_t signedD3 = static_cast<int64_t>(d3);
+            return static_cast<float>(static_cast<double>(signedD3) * invCicGain);
+        };
+
+        float recL = stepChannel(0, startL, targetL);
+        float recR = stepChannel(1, startR, targetR);
+        _prevL = static_cast<float>(targetL);
+        _prevR = static_cast<float>(targetR);
+
+        // Mild 3-tap inverse-sinc CIC droop compensator [-0.09, 1.18, -0.09] to keep 20Hz-18kHz flat
+        auto comp = [](float x, float& z1, float& z2) -> float {
+            const float y = -0.09f * z2 + 1.18f * z1 - 0.09f * x;
+            z2 = z1;
+            z1 = x;
+            return y;
+        };
+        recL = comp(recL, _liveCompZ1[0], _liveCompZ2[0]);
+        recR = comp(recR, _liveCompZ1[1], _liveCompZ2[1]);
+
         _liveLp1.processSample(recL, recR);
         _liveLp2.processSample(recL, recR);
-        interleavedLR[i * 2] = recL;
-        interleavedLR[i * 2 + 1] = recR;
+
+        // Smooth 64-frame crossfade on start/rate-switch so CIC pipeline fill (3 frames) never clicks
+        if (_liveWarmupFrames < 64) {
+            const float wet = static_cast<float>(_liveWarmupFrames) / 64.0f;
+            recL = dryL + (recL - dryL) * wet;
+            recR = dryR + (recR - dryR) * wet;
+            ++_liveWarmupFrames;
+        }
+
+        interleavedLR[i * 2] = std::clamp(recL, -1.0f, 1.0f);
+        interleavedLR[i * 2 + 1] = std::clamp(recR, -1.0f, 1.0f);
     }
 }
 

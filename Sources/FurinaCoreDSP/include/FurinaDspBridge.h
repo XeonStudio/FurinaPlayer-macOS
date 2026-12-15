@@ -19,6 +19,57 @@ typedef struct FurinaParametricBand {
     int32_t scope;      // 0=Stereo, 1=Left, 2=Right, 3=Mid, 4=Side
 } FurinaParametricBand;
 
+typedef struct FurinaNeoverbConfig {
+    bool enabled;
+    int32_t presetIndex;
+    float blendX;
+    float blendY;
+
+    float reflectionsSpace;
+    float reflectionsTimeMs;
+    float reflectionsSize;
+    float reflectionsDiffusion;
+    float reflectionsAngle;
+    float reflectionsLowpassHz;
+
+    float plateSpace;
+    int32_t plateType;
+    float plateSize;
+    float plateDiffusion;
+    float plateAttackPct;
+    float plateCrossoverHz;
+    float plateHiLoBalance;
+    float plateDampingHz;
+    bool plateSyncEnabled;
+
+    float hallSpace;
+    int32_t hallType;
+    float hallSize;
+    float hallDiffusion;
+    float hallAttackPct;
+    float hallCrossoverHz;
+    float hallHiLoBalance;
+    float hallDampingHz;
+    bool hallSyncEnabled;
+
+    int32_t modMode;
+    float modRateHz;
+    float modDepthPct;
+    float preDelayMs;
+    float smoothPct;
+    float dryWetPct;
+    float levelDb;
+
+    bool preEqEnabled;
+    FurinaParametricBand preEqBands[3];
+    bool reverbEqEnabled;
+    FurinaParametricBand reverbEqBands[3];
+
+    bool autoCutEnabled;
+    bool unmaskEnabled;
+    float unmaskAmountPct;
+} FurinaNeoverbConfig;
+
 typedef struct FurinaDspConfig {
     int32_t sampleRate;
     float masterGain;
@@ -141,6 +192,8 @@ typedef struct FurinaDspConfig {
     bool swapLeftRight;
 
     int32_t upsampleFactor; // legacy kept in sync with srcMultiplier (1, 2, 4, 8)
+
+    FurinaNeoverbConfig neoverb;
 } FurinaDspConfig;
 
 typedef struct FurinaInsightSnapshot {
@@ -165,6 +218,35 @@ typedef struct FurinaInsightSnapshot {
     float scopeRight[256];
     float vectorPoints[128];       // 64 [L, R] pre-emphasized stereo vector pairs
 } FurinaInsightSnapshot;
+
+typedef struct FurinaInsightProFrame {
+    float shortTermLufs;
+    float integratedLufs;
+    float momentaryLufs;
+    float lraLu;
+    float truePeakDb;
+    float peakLeftDb;
+    float peakRightDb;
+    float rmsLeftDb;
+    float rmsRightDb;
+    float peakHoldLeftDb;
+    float peakHoldRightDb;
+    float phaseCorrelation;
+    float stereoBalance;
+    int32_t sampleRate;
+    int32_t fftSize;       // 8192 (4096 or 8192 based on InsightProAnalyzer)
+    int32_t specCols;      // 64
+    int32_t specBins;      // 128
+    int32_t historyCount;  // <= 240
+    float spectrumBins[128];
+    float spectrumPeakHold[128];
+    float vectorPoints[1024];  // 512 [L, R] sample pairs
+    float polarLevel[64];      // 64 angular radial RMS magnitudes for Polar Level mode
+    float historyInt[240];
+    float historyShort[240];
+    float historyMom[240];
+    float spectrogramRows[64 * 128]; // row 0 = oldest, row specCols-1 = newest, normalized 0..1 (-90..0 dB)
+} FurinaInsightProFrame;
 
 typedef struct FurinaSrcProfileInfo {
     char id[48];
@@ -218,11 +300,26 @@ void furina_dsp_set_sample_rate(FurinaDspEngine* engine, int32_t sampleRate);
 void furina_dsp_default_config(FurinaDspConfig* config, int32_t sampleRate);
 void furina_dsp_update_config(FurinaDspEngine* engine, const FurinaDspConfig* config);
 void furina_dsp_process_interleaved(FurinaDspEngine* engine, float* interleavedLR, int32_t frameCount);
+void furina_dsp_process_buffer(FurinaDspEngine* engine, float* interleavedLR, int32_t frameCount);
 void furina_dsp_reset(FurinaDspEngine* engine);
 void furina_dsp_get_insight_snapshot(FurinaDspEngine* engine, FurinaInsightSnapshot* outSnapshot);
+void furina_dsp_get_insight_pro_frame(FurinaDspEngine* engine, FurinaInsightProFrame* outFrame);
+void furina_dsp_reset_insight_pro(FurinaDspEngine* engine);
+void furina_dsp_push_insight_samples(FurinaDspEngine* engine, const float* interleavedLR, int32_t frameCount);
 void furina_dsp_eval_eq_curve(const FurinaDspConfig* config, float* outDb, int32_t pointCount);
 void furina_dsp_eval_opra_curve(const FurinaDspConfig* config, float* outAdjustedDb, float* outOriginalDb, int32_t pointCount);
 void furina_dsp_eval_room_curve(const FurinaDspConfig* config, float* outDb, int32_t pointCount);
+void furina_dsp_eval_neoverb_eq_curve(const FurinaDspConfig* config, bool isReverbEq, int32_t sampleRate, float* outDb, int32_t pointCount);
+void furina_dsp_wsola_stretch_pitch(
+    const float* inLR,
+    int32_t inFrames,
+    float* outLR,
+    int32_t maxOutFrames,
+    int32_t* outFrames,
+    float speedRatio,
+    float pitchSemitones,
+    int32_t sampleRate
+);
 
 bool furina_dsp_load_room_ir(FurinaDspEngine* engine, const float* leftTaps, const float* rightTaps, int32_t tapCount, int32_t irSampleRate);
 void furina_dsp_clear_room_ir(FurinaDspEngine* engine);

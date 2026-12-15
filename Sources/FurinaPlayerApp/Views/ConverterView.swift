@@ -5,308 +5,734 @@ import UniformTypeIdentifiers
 
 struct ConverterView: View {
     @ObservedObject var vm: PlayerViewModel
-    @State private var selectedSection = 0 // 0 = Converter, 1 = Hearing Test
-    @State private var sourceFileURL: URL?
-    @State private var convertStatus: String = ""
-    @State private var targetFormat: String = "wav"
+    @StateObject private var converter = FormatConverterService()
 
-    // 9-band Pure-Tone Hearing Test (125Hz - 16kHz)
-    private let testFreqs: [Double] = [125, 250, 500, 1000, 2000, 4000, 8000, 12000, 16000]
-    @State private var thresholdsDb: [Double] = [Double](repeating: 0.0, count: 9)
-    @State private var activeFreqIdx: Int?
-    @State private var toneEngine: AVAudioEngine?
+    @State private var selectedSection = 0 // 0 = Converter, 1 = Pure-Tone Audiometry, 2 = ECHO Tag Workbench
+    @AppStorage("converter_target_format") private var targetFormatRaw: String = ConversionTargetFormat.auto.rawValue
+    @AppStorage("converter_auto_enrich") private var autoEnrichTags: Bool = true
+    @AppStorage("converter_output_dir") private var outputDirectory: String = ""
+    @State private var isDropTargeted: Bool = false
+
+    private var selectedTargetFormat: Binding<ConversionTargetFormat> {
+        Binding(
+            get: { ConversionTargetFormat(rawValue: targetFormatRaw) ?? .auto },
+            set: { targetFormatRaw = $0.rawValue }
+        )
+    }
+
+    private var cardBackground: Color {
+        vm.isLightAppearance
+            ? Color.white.opacity(0.68)
+            : Color(red: 0.07, green: 0.10, blue: 0.18).opacity(0.62)
+    }
+
+    private var cardBorder: Color {
+        vm.isLightAppearance
+            ? Color.black.opacity(0.10)
+            : Color.white.opacity(0.14)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text(Loc.t("格式转换与黄金听感测听", "Format Converter & Hearing Test"))
-                    .font(.system(size: 20, weight: .bold))
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Loc.t("工具箱", "Toolbox"))
+                        .font(.system(size: 20, weight: .bold))
+                    Text(Loc.t("格式转换 · 纯音测听 · 元数据工作台", "Format Converter · Pure-Tone Audiometry · Metadata Workbench"))
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+
                 Spacer()
+
                 Picker("", selection: $selectedSection) {
-                    Text(Loc.t("格式转换工作台", "Format Converter")).tag(0)
-                    Text(Loc.t("9 频点纯音测听", "Pure-Tone Hearing Test")).tag(1)
+                    Text(Loc.t("格式转换", "Format Converter")).tag(0)
+                    Text(Loc.t("9 频点纯音测听", "Pure-Tone Audiometry")).tag(1)
+                    Text(Loc.t("工作台 (批量整理)", "Tag Workbench")).tag(2)
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 280)
+                .frame(width: 420)
             }
 
             if selectedSection == 0 {
                 converterSection
+            } else if selectedSection == 1 {
+                PureToneAudiometryView(vm: vm)
             } else {
-                hearingTestSection
+                TagWorkbenchView(vm: vm, service: vm.workbenchService)
             }
-
-            Spacer()
         }
         .padding(24)
-        .onDisappear { stopTone() }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("FurinaSnapshotToolboxSection"))) { note in
+            if let key = note.object as? String {
+                switch key {
+                case "hearing": selectedSection = 1
+                case "workbench": selectedSection = 2
+                default: selectedSection = 0
+                }
+            }
+        }
     }
+
+    // MARK: - Main Format Converter Section
 
     private var converterSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(Loc.t("支持标准音频转码为无损 WAV，以及识别加密音频容器头（.ncm / .mgg / .mflac / .kgm / .vpr / .kwm）。", "Convert audio to lossless WAV and inspect encrypted container headers (.ncm/.mgg/.mflac/.kgm/.vpr/.kwm)."))
-                .font(.system(size: 12))
-                .foregroundColor(.secondary)
-
-            HStack(spacing: 12) {
-                Button(Loc.t("选择源文件", "Choose Source File")) {
-                    let panel = NSOpenPanel()
-                    if panel.runModal() == .OK, let url = panel.url {
-                        sourceFileURL = url
-                        convertStatus = inspectContainer(url: url)
-                    }
-                }
-                .buttonStyle(.bordered)
-
-                if let url = sourceFileURL {
-                    Text(url.lastPathComponent)
-                        .font(.system(size: 12, weight: .medium))
-                }
-
-                Spacer()
-
-                Picker("", selection: $targetFormat) {
-                    Text("WAV").tag("wav")
-                    Text("DSF (SDM)").tag("dsf")
-                    Text("DoP WAV").tag("dop")
-                    Text("FLAC").tag("flac")
-                    Text("MP3").tag("mp3")
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 310)
-
-                Button(Loc.t("开始解密 / 转码", "Decrypt / Convert")) {
-                    convertAudio()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(sourceFileURL == nil)
+            headerCard
+            optionsCard
+            if converter.isConverting || (!converter.items.isEmpty && converter.completedCount > 0) {
+                overallProgressCard
             }
-
-            if !convertStatus.isEmpty {
-                Text(convertStatus)
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(red: 0.4, green: 0.85, blue: 1.0))
-            }
+            taskQueueCard
         }
-        .padding(18)
-        .background(Color.white.opacity(0.05))
-        .cornerRadius(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private var hearingTestSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(Loc.t("点击各频点播放纯音并调节刚好听清的补偿阈值（dB），完成后可一键生成 10 段 EQ 黄金听感曲线。", "Click each frequency to audition a pure tone, adjust threshold (dB), then generate a 10-band EQ compensation curve."))
+    // MARK: - Header Card
+
+    private var headerCard: some View {
+        HStack(alignment: .center, spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.14, green: 0.56, blue: 0.98),
+                                Color(red: 0.05, green: 0.72, blue: 0.92)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 46, height: 46)
+                    .shadow(color: Color(red: 0.08, green: 0.62, blue: 0.96).opacity(0.35), radius: 8, y: 3)
+
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(Loc.t("音频格式转换与标签补全", "Audio Format Converter & Tag Enrichment"))
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.primary)
+
+                Text(Loc.t(
+                    "支持网易云 (.ncm)、QQ 音乐 (.mgg / .mflac)、酷狗 (.kgm / .vpr)、酷我 (.kwm) 解密转换为通用 MP3 / FLAC，并自动检查补齐元数据、内嵌歌词与专辑封面。",
+                    "Decrypt NetEase (.ncm), QQ Music (.mgg/.mflac), KuGou (.kgm/.vpr), and KuWo (.kwm) into MP3 / FLAC, and automatically enrich metadata, lyrics, and cover art."
+                ))
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
 
-            HStack(spacing: 10) {
-                ForEach(0..<9, id: \.self) { idx in
-                    VStack(spacing: 6) {
-                        Button(activeFreqIdx == idx ? Loc.t("停止", "Stop") : "\(Int(testFreqs[idx]))") {
-                            if activeFreqIdx == idx {
-                                stopTone()
-                            } else {
-                                playTone(freq: testFreqs[idx], idx: idx)
+            Spacer(minLength: 12)
+
+            HStack(spacing: 8) {
+                actionButton(
+                    title: Loc.t("添加文件", "Add Files"),
+                    systemImage: "doc.badge.plus",
+                    tint: Color(red: 0.22, green: 0.68, blue: 0.98)
+                ) {
+                    pickFiles()
+                }
+                .disabled(converter.isConverting)
+
+                actionButton(
+                    title: Loc.t("添加文件夹", "Add Folder"),
+                    systemImage: "folder.badge.plus",
+                    tint: Color(red: 0.96, green: 0.72, blue: 0.24)
+                ) {
+                    pickInputFolder()
+                }
+                .disabled(converter.isConverting)
+
+                if converter.isConverting {
+                    Button {
+                        converter.cancelConversion()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(Loc.t("停止转换", "Stop"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(red: 0.88, green: 0.28, blue: 0.28))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        converter.startConversion(
+                            targetFormat: selectedTargetFormat.wrappedValue,
+                            outputDirectory: outputDirectory,
+                            autoEnrichTags: autoEnrichTags,
+                            vm: vm
+                        )
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(Loc.t("开始转换", "Start"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(
+                                    converter.items.isEmpty
+                                        ? Color(red: 0.14, green: 0.56, blue: 0.98).opacity(0.45)
+                                        : Color(red: 0.14, green: 0.56, blue: 0.98)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(converter.items.isEmpty)
+                }
+
+                actionButton(
+                    title: Loc.t("清空列表", "Clear"),
+                    systemImage: "trash",
+                    tint: Color(red: 0.95, green: 0.42, blue: 0.36)
+                ) {
+                    converter.clearList()
+                }
+                .disabled(converter.isConverting || converter.items.isEmpty)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 15)
+        .background(cardBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(cardBorder, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func actionButton(
+        title: String,
+        systemImage: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(tint)
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(.primary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(vm.isLightAppearance ? Color.black.opacity(0.05) : Color.white.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.12), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Options Card
+
+    private var optionsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                Text(Loc.t("目标格式", "Target Format"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .frame(width: 96, alignment: .leading)
+
+                Picker("", selection: selectedTargetFormat) {
+                    ForEach(ConversionTargetFormat.allCases) { fmt in
+                        Text(fmt.displayName).tag(fmt)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 210, alignment: .leading)
+                .disabled(converter.isConverting)
+
+                Toggle(isOn: $autoEnrichTags) {
+                    Text(Loc.t("自动检查并补齐音乐元数据、内嵌歌词与专辑封面", "Auto-check & enrich metadata, embedded lyrics, and album cover"))
+                        .font(.system(size: 13))
+                        .foregroundColor(.primary)
+                }
+                .toggleStyle(.checkbox)
+                .disabled(converter.isConverting)
+                .padding(.leading, 8)
+
+                Spacer()
+            }
+
+            HStack(spacing: 14) {
+                Text(Loc.t("保存路径", "Output Path"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .frame(width: 96, alignment: .leading)
+
+                TextField(
+                    Loc.t("与源文件同目录（可在右侧自定义路径）", "Same folder as source file (or browse custom folder)"),
+                    text: $outputDirectory
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(vm.isLightAppearance ? Color.black.opacity(0.05) : Color.white.opacity(0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.10), lineWidth: 1)
+                )
+                .disabled(converter.isConverting)
+
+                secondaryButton(Loc.t("浏览文件夹...", "Browse...")) {
+                    pickOutputFolder()
+                }
+                .disabled(converter.isConverting)
+
+                secondaryButton(Loc.t("打开输出目录", "Open Output")) {
+                    openOutputDirectory()
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .background(cardBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(cardBorder, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func secondaryButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(vm.isLightAppearance ? Color.black.opacity(0.05) : Color.white.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.12), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Overall Progress Strip
+
+    private var overallProgressCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(converter.overallStatusText.isEmpty ? Loc.t("转换队列进度", "Queue Progress") : converter.overallStatusText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.primary)
+                Spacer()
+                Text("\(Int(converter.overallProgress.rounded()))%")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundColor(Color(red: 0.14, green: 0.72, blue: 0.98))
+            }
+            ProgressView(value: converter.overallProgress, total: 100)
+                .progressViewStyle(.linear)
+                .tint(Color(red: 0.14, green: 0.65, blue: 0.98))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(cardBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(cardBorder, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: - Task List / Dropzone Card
+
+    private var taskQueueCard: some View {
+        ZStack {
+            if converter.items.isEmpty {
+                emptyDropzoneView
+            } else {
+                VStack(spacing: 0) {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(converter.items) { item in
+                                ConverterTaskRowView(
+                                    item: item,
+                                    isLight: vm.isLightAppearance,
+                                    onReveal: { revealInFinder(item.outputURL) },
+                                    onRemove: { converter.removeItem(item.id) }
+                                )
                             }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .padding(14)
+                    }
 
-                        Text(String(format: "%+.0f dB", thresholdsDb[idx]))
-                            .font(.system(size: 10, design: .monospaced))
+                    Divider()
+                        .opacity(0.25)
+
+                    HStack {
+                        Image(systemName: "arrow.down.doc")
+                            .font(.system(size: 11))
                             .foregroundColor(.secondary)
-
-                        Slider(value: $thresholdsDb[idx], in: -12...12)
+                        Text(Loc.t(
+                            "支持继续拖拽文件或文件夹到此区域 · 共 \(converter.items.count) 首，已完成 \(converter.completedCount) 首",
+                            "Drop more files or folders here · \(converter.items.count) total, \(converter.completedCount) completed"
+                        ))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        Spacer()
                     }
-                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
                 }
-            }
-            .padding(14)
-            .background(Color.white.opacity(0.04))
-            .cornerRadius(12)
-
-            HStack {
-                Spacer()
-                Button(Loc.t("生成并应用 10 段 EQ 黄金听感", "Apply 10-Band EQ Compensation")) {
-                    applyHearingCompensation()
-                }
-                .buttonStyle(.borderedProminent)
             }
         }
-        .padding(18)
-        .background(Color.white.opacity(0.05))
-        .cornerRadius(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(cardBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(
+                    isDropTargeted ? Color(red: 0.14, green: 0.68, blue: 0.98) : cardBorder,
+                    lineWidth: isDropTargeted ? 2 : 1
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
     }
 
-    private func inspectContainer(url: URL) -> String {
-        let ext = url.pathExtension.lowercased()
-        if ext == "ncm" {
-            return Loc.t("检测到网易云加密容器 .ncm：点击右侧按钮可直接解密并转码。", "Detected NetEase .ncm container: ready for AES/RC4 decryption.")
+    private var emptyDropzoneView: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.14, green: 0.56, blue: 0.98),
+                                Color(red: 0.05, green: 0.72, blue: 0.92)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 40, height: 40)
+
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+
+            Text(Loc.t(
+                "拖拽 .ncm / .mgg / .kgm / .kwm 文件或文件夹到此处，或点击上方按钮添加",
+                "Drag & drop .ncm / .mgg / .kgm / .kwm files or folders here, or use the buttons above"
+            ))
+            .font(.system(size: 13))
+            .foregroundColor(.secondary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 24)
         }
-        let encryptedExts = ["mgg", "mflac", "kgm", "vpr", "kwm"]
-        if encryptedExts.contains(ext) {
-            return Loc.t("检测到加密音频容器 .\(ext)：当前版本支持原生 .ncm 解密，其余容器需外部解密工具。", "Detected encrypted container .\(ext): native decryption currently supports .ncm.")
-        }
-        let ffNote = NcmDecryptor.locateFfmpeg() != nil ? "FFmpeg + CoreAudio" : "CoreAudio WAV"
-        return Loc.t("标准音频文件 (\(ext.uppercased()))，可用引擎：\(ffNote)。", "Standard audio (\(ext.uppercased())), engine: \(ffNote).")
+        .padding(.horizontal, 32)
+        .padding(.vertical, 26)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(vm.isLightAppearance ? Color.black.opacity(0.025) : Color.white.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isDropTargeted
+                        ? Color(red: 0.14, green: 0.68, blue: 0.98)
+                        : (vm.isLightAppearance ? Color.black.opacity(0.14) : Color.white.opacity(0.16)),
+                    style: StrokeStyle(lineWidth: 1.2, dash: [6, 5])
+                )
+        )
+        .padding(24)
     }
 
-    private func convertAudio() {
-        guard let src = sourceFileURL else { return }
-        let ext = src.pathExtension.lowercased()
+    // MARK: - Actions & File Panels
 
-        if ext == "ncm" {
-            let panel = NSOpenPanel()
-            panel.canChooseDirectories = true
-            panel.canChooseFiles = false
-            panel.prompt = Loc.t("选择解密输出目录", "Choose Output Directory")
-            guard panel.runModal() == .OK, let outDir = panel.url else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let decryptedURL = try NcmDecryptor.decryptNcm(at: src, toDirectory: outDir)
-                    DispatchQueue.main.async {
-                        convertStatus = Loc.t("NCM 解密成功: \(decryptedURL.lastPathComponent)", "NCM Decrypted: \(decryptedURL.lastPathComponent)")
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        convertStatus = Loc.t("NCM 解密失败: \(error.localizedDescription)", "NCM Decrypt failed: \(error.localizedDescription)")
-                    }
-                }
-            }
-            return
+    private func pickFiles() {
+        let panel = NSOpenPanel()
+        panel.title = Loc.t("选择要解密或转换的音频文件", "Select Audio Files")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            converter.addFiles(panel.urls)
         }
+    }
 
-        let fileExt = targetFormat == "dop" ? "wav" : targetFormat
-        let suffix = targetFormat == "dop" ? "_dop_dsd.wav" : "_converted.\(fileExt)"
-        let savePanel = NSSavePanel()
-        savePanel.nameFieldStringValue = src.deletingPathExtension().lastPathComponent + suffix
-        guard savePanel.runModal() == .OK, let dest = savePanel.url else { return }
-
-        if targetFormat == "dsf" {
-            convertStatus = Loc.t("正在执行 SDM 1-bit DSF 调制编码...", "Encoding 1-bit DSF via SDM...")
-            var cfg = vm.buildCurrentDspConfig()
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try vm.audioBridge.exportDsf(from: src, to: dest, configPtr: &cfg)
-                    DispatchQueue.main.async {
-                        convertStatus = Loc.t("DSF 1-bit 转换完成: \(dest.lastPathComponent)", "DSF 1-bit Exported: \(dest.lastPathComponent)")
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        convertStatus = Loc.t("DSF 转换失败: \(error.localizedDescription)", "DSF Failed: \(error.localizedDescription)")
-                    }
-                }
-            }
-            return
-        }
-
-        if targetFormat == "dop" {
-            convertStatus = Loc.t("正在封装 24-bit DoP (0x05/0xFA)...", "Encoding 24-bit DoP WAV...")
-            var cfg = vm.buildCurrentDspConfig()
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try vm.audioBridge.exportDopWav(from: src, to: dest, configPtr: &cfg)
-                    DispatchQueue.main.async {
-                        convertStatus = Loc.t("DoP 封装完成: \(dest.lastPathComponent)", "DoP WAV Exported: \(dest.lastPathComponent)")
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        convertStatus = Loc.t("DoP 转换失败: \(error.localizedDescription)", "DoP Failed: \(error.localizedDescription)")
-                    }
-                }
-            }
-            return
-        }
-
-        if targetFormat == "wav" {
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try vm.audioBridge.exportWav(from: src, to: dest, startSeconds: 0, endSeconds: 0, fadeInSeconds: 0, fadeOutSeconds: 0, normalize: false, applyDsp: false)
-                    DispatchQueue.main.async {
-                        convertStatus = Loc.t("WAV 转码完成: \(dest.lastPathComponent)", "WAV Converted: \(dest.lastPathComponent)")
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        convertStatus = Loc.t("转码失败: \(error.localizedDescription)", "Failed: \(error.localizedDescription)")
-                    }
-                }
-            }
-            return
-        }
-
-        guard let ffmpegPath = NcmDecryptor.locateFfmpeg() else {
-            convertStatus = Loc.t("未检测到 ffmpeg，当前仅支持原生无损 WAV 转码。", "FFmpeg not found; only native WAV conversion is available.")
-            return
-        }
-
-        convertStatus = Loc.t("正在调用 FFmpeg 转码...", "Transcoding via FFmpeg...")
-        DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: ffmpegPath)
-            proc.arguments = ["-y", "-i", src.path, dest.path]
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                DispatchQueue.main.async {
-                    if proc.terminationStatus == 0 {
-                        convertStatus = Loc.t("转码完成: \(dest.lastPathComponent)", "Converted: \(dest.lastPathComponent)")
-                    } else {
-                        convertStatus = Loc.t("FFmpeg 转码退出码 \(proc.terminationStatus)", "FFmpeg exited with \(proc.terminationStatus)")
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    convertStatus = Loc.t("启动 FFmpeg 失败: \(error.localizedDescription)", "Failed to launch FFmpeg: \(error.localizedDescription)")
-                }
+    private func pickInputFolder() {
+        let panel = NSOpenPanel()
+        panel.title = Loc.t("选择要批量扫描的文件夹", "Select Input Folder")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            for folder in panel.urls {
+                converter.addFolder(folder)
             }
         }
     }
 
-    private func playTone(freq: Double, idx: Int) {
-        stopTone()
-        let engine = AVAudioEngine()
-        let sr = 48000.0
-        var phase = 0.0
-        let step = 2.0 * Double.pi * freq / sr
-        let gain = Float(pow(10.0, (thresholdsDb[idx] - 18.0) / 20.0))
+    private func pickOutputFolder() {
+        let panel = NSOpenPanel()
+        panel.title = Loc.t("选择自定义输出目录", "Select Output Folder")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            outputDirectory = url.path
+        }
+    }
 
-        let srcNode = AVAudioSourceNode { _, _, frameCount, audioBufferList -> OSStatus in
-            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            for frame in 0..<Int(frameCount) {
-                let sample = Float(sin(phase)) * gain
-                phase += step
-                if phase > 2.0 * Double.pi { phase -= 2.0 * Double.pi }
-                for buf in abl {
-                    let ptr = buf.mData?.assumingMemoryBound(to: Float.self)
-                    ptr?[frame] = sample
+    private func openOutputDirectory() {
+        let trimmed = outputDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetDir: URL?
+        if !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) {
+            targetDir = URL(fileURLWithPath: trimmed, isDirectory: true)
+        } else if let completedOut = converter.items.first(where: { $0.outputURL != nil })?.outputURL {
+            targetDir = completedOut.deletingLastPathComponent()
+        } else if let firstSrc = converter.items.first?.sourceURL {
+            targetDir = firstSrc.deletingLastPathComponent()
+        } else {
+            targetDir = nil
+        }
+
+        if let dir = targetDir {
+            NSWorkspace.shared.open(dir)
+        }
+    }
+
+    private func revealInFinder(_ url: URL?) {
+        guard let url else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        let urlProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !urlProviders.isEmpty else { return false }
+
+        let group = DispatchGroup()
+        var droppedURLs: [URL] = []
+        let lock = NSLock()
+
+        for provider in urlProviders {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                defer { group.leave() }
+                if let data = item as? Data,
+                   let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    lock.lock()
+                    droppedURLs.append(url)
+                    lock.unlock()
+                } else if let url = item as? URL {
+                    lock.lock()
+                    droppedURLs.append(url)
+                    lock.unlock()
+                } else if let pathStr = item as? String,
+                          let url = URL(string: pathStr) {
+                    lock.lock()
+                    droppedURLs.append(url)
+                    lock.unlock()
                 }
             }
-            return noErr
         }
-        let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
-        engine.attach(srcNode)
-        engine.connect(srcNode, to: engine.mainMixerNode, format: fmt)
-        try? engine.start()
-        toneEngine = engine
-        activeFreqIdx = idx
+
+        group.notify(queue: .main) {
+            if !droppedURLs.isEmpty {
+                converter.addURLs(droppedURLs)
+            }
+        }
+        return true
+    }
+}
+
+// MARK: - Task Row Component
+
+private struct ConverterTaskRowView: View {
+    let item: ConversionTaskItem
+    let isLight: Bool
+    let onReveal: () -> Void
+    let onRemove: () -> Void
+
+    private var formatBadgeColor: Color {
+        let ext = item.sourceFormatLabel.uppercased()
+        if ext == "NCM" {
+            return Color(red: 0.90, green: 0.24, blue: 0.34)
+        }
+        if ext.hasPrefix("QMC") || ext.hasPrefix("MGG") || ext.hasPrefix("MFLAC") || ext == "TKM" || ext.hasPrefix("BKC") {
+            return Color(red: 0.12, green: 0.72, blue: 0.45)
+        }
+        if ext.hasPrefix("KGM") || ext == "VPR" {
+            return Color(red: 0.16, green: 0.52, blue: 0.96)
+        }
+        if ext == "KWM" {
+            return Color(red: 0.92, green: 0.56, blue: 0.14)
+        }
+        return Color(red: 0.38, green: 0.46, blue: 0.62)
     }
 
-    private func stopTone() {
-        toneEngine?.stop()
-        toneEngine = nil
-        activeFreqIdx = nil
+    private var statusColor: Color {
+        switch item.status {
+        case .pending: return .secondary
+        case .processing: return Color(red: 0.14, green: 0.70, blue: 0.98)
+        case .completed: return Color(red: 0.22, green: 0.80, blue: 0.50)
+        case .failed: return Color(red: 0.95, green: 0.36, blue: 0.36)
+        }
     }
 
-    private func applyHearingCompensation() {
-        stopTone()
-        vm.settings.dsp.eqEnabled = true
-        var mapped = [Float](repeating: 0, count: 10)
-        mapped[0] = Float(thresholdsDb[0]) * 0.5
-        for i in 1...9 {
-            mapped[i] = Float(thresholdsDb[min(i - 1, 8)])
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            // Left container format badge
+            Text(item.sourceFormatLabel)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .frame(minWidth: 54)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(formatBadgeColor)
+                )
+
+            // Center metadata + status + progress
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(item.fileName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Text(item.fileSizeText)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+
+                    if !item.targetFormatLabel.isEmpty {
+                        Text("-> \(item.targetFormatLabel)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(red: 0.06, green: 0.65, blue: 0.92))
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(item.statusText)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(statusColor)
+                        .lineLimit(1)
+
+                    if item.status == .completed && item.enrichmentEvaluated {
+                        HStack(spacing: 5) {
+                            enrichmentChip(
+                                ok: item.hasMetadata,
+                                title: item.metadataCompleted
+                                    ? Loc.t("元数据(已补齐)", "Metadata (Enriched)")
+                                    : (item.hasMetadata ? Loc.t("元数据 OK", "Metadata OK") : Loc.t("元数据缺失", "No Metadata"))
+                            )
+                            enrichmentChip(
+                                ok: item.hasLyrics,
+                                title: item.lyricsCompleted
+                                    ? Loc.t("歌词(已补齐)", "Lyrics (Enriched)")
+                                    : (item.hasLyrics ? Loc.t("内嵌歌词 OK", "Lyrics OK") : Loc.t("无内嵌歌词", "No Lyrics"))
+                            )
+                            enrichmentChip(
+                                ok: item.hasCover,
+                                title: item.coverCompleted
+                                    ? Loc.t("封面(已补齐)", "Cover (Enriched)")
+                                    : (item.hasCover ? Loc.t("封面 OK", "Cover OK") : Loc.t("无封面", "No Cover"))
+                            )
+                        }
+                    }
+                }
+
+                ProgressView(value: item.progress, total: 100)
+                    .progressViewStyle(.linear)
+                    .tint(item.status == .failed ? Color.red : Color(red: 0.14, green: 0.65, blue: 0.98))
+            }
+
+            Spacer(minLength: 8)
+
+            // Right actions
+            HStack(spacing: 6) {
+                if item.outputURL != nil {
+                    Button(action: onReveal) {
+                        Text(Loc.t("在访达中显示", "Show in Finder"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isLight ? Color.black.opacity(0.06) : Color.white.opacity(0.09))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button(action: onRemove) {
+                    Text(Loc.t("移除", "Remove"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isLight ? Color.black.opacity(0.04) : Color.white.opacity(0.06))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(item.status == .processing)
+            }
         }
-        vm.settings.dsp.eqBands = mapped
-        vm.saveAndSyncDsp()
-        vm.selectedTab = .dsp
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isLight ? Color.black.opacity(0.03) : Color.white.opacity(0.05))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(isLight ? Color.black.opacity(0.08) : Color.white.opacity(0.10), lineWidth: 1)
+        )
+    }
+
+    private func enrichmentChip(ok: Bool, title: String) -> some View {
+        Text(title)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundColor(ok ? Color(red: 0.22, green: 0.80, blue: 0.50) : Color(red: 0.94, green: 0.65, blue: 0.22))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(ok ? Color.green.opacity(0.12) : Color.orange.opacity(0.12))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .stroke(ok ? Color.green.opacity(0.32) : Color.orange.opacity(0.32), lineWidth: 1)
+            )
     }
 }

@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <CoreAudio/CoreAudio.h>
+#import <AVFoundation/AVFoundation.h>
 #include "FurinaDspBridge.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -36,6 +37,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) double targetOutputSampleRate;
 @property (nonatomic, readonly) BOOL isSrcActive;
 @property (nonatomic, assign) float volume;
+@property (nonatomic, assign) float playbackRate;
+@property (nonatomic, assign) float pitchSemitones;
+@property (nonatomic, assign) BOOL crossfadeEnabled;
+@property (nonatomic, assign) float fadeDurationSeconds;
 @property (nonatomic, copy, nullable) void (^onPlaybackEnded)(void);
 
 - (instancetype)init;
@@ -62,9 +67,11 @@ NS_ASSUME_NONNULL_BEGIN
                       error:(NSError **)error;
 - (BOOL)play;
 - (void)pause;
+- (void)pauseWithFadeOutCompletion:(void (^ _Nullable)(void))completion;
 - (void)stop;
 - (void)seekToSeconds:(double)seconds;
 - (void)setKeepAwake:(BOOL)enable;
+- (nullable AVAudioMix *)createDspAudioMixForAsset:(AVAsset *)asset;
 
 - (NSArray<NSNumber *> *)readWaveformPeaksAtURL:(NSURL *)url bucketCount:(NSInteger)bucketCount;
 - (nullable FurinaAuditionEnvelope *)computeAuditionEnvelopeAtURL:(NSURL *)url bucketCount:(NSInteger)bucketCount;
@@ -77,6 +84,41 @@ NS_ASSUME_NONNULL_BEGIN
                normalize:(BOOL)normalize
                 applyDsp:(BOOL)applyDsp
                    error:(NSError **)error;
+
+// --- Independent Audio Editor Buffer, Undo/Redo, Preview & Insight Pro ---
+@property (nonatomic, readonly) BOOL editorHasAudio;
+@property (nonatomic, readonly) double editorDurationSeconds;
+@property (nonatomic, readonly) double editorSampleRate;
+@property (nonatomic, readonly) int32_t editorChannels;
+@property (nonatomic, readonly) double editorCurrentTimeSeconds;
+@property (nonatomic, readonly) BOOL editorIsPlaying;
+@property (nonatomic, readonly) BOOL editorCanUndo;
+@property (nonatomic, readonly) BOOL editorCanRedo;
+
+- (BOOL)loadEditorAudioAtURL:(NSURL *)url error:(NSError **)error;
+- (BOOL)editorTrimToStartSeconds:(double)startSec endSeconds:(double)endSec;
+- (BOOL)editorDeleteStartSeconds:(double)startSec endSeconds:(double)endSec;
+- (BOOL)editorApplyFadeInSeconds:(double)fadeInSec fadeOutSeconds:(double)fadeOutSec curveType:(int32_t)curveType;
+- (BOOL)editorNormalizeToDbfs:(float)targetDbfs;
+- (BOOL)editorApplyDspConfig:(const FurinaDspConfig * _Nullable)config speedRatio:(float)speedRatio pitchSemitones:(float)pitchSemitones;
+- (BOOL)editorUndo;
+- (BOOL)editorRedo;
+- (nullable FurinaAuditionEnvelope *)editorComputeCurrentEnvelopeWithBuckets:(NSInteger)bucketCount;
+- (BOOL)editorExportWavToURL:(NSURL *)destURL error:(NSError **)error;
+
+- (void)editorPlayPreviewFromSeconds:(double)startSec
+                          speedRatio:(float)speed
+                      pitchSemitones:(float)pitch
+                          liveConfig:(const FurinaDspConfig * _Nullable)liveConfig;
+- (void)editorPausePreview;
+- (void)editorStopPreview;
+- (void)editorSeekPreviewSeconds:(double)seconds;
+- (void)editorUpdateLiveConfig:(const FurinaDspConfig * _Nullable)liveConfig speedRatio:(float)speed pitchSemitones:(float)pitch;
+- (FurinaInsightSnapshot)editorCurrentInsightSnapshot;
+- (FurinaInsightProFrame)currentInsightProFrame;
+- (void)resetInsightProMeters;
+- (FurinaInsightProFrame)editorCurrentInsightProFrame;
+- (void)editorResetInsightProMeters;
 
 @end
 

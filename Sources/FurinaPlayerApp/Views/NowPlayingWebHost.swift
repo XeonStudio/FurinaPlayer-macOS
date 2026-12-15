@@ -6,8 +6,65 @@ import FurinaAudioBridge
 
 // MARK: - Custom URL Scheme Handler (serves NowPlayingThemes from Bundle / local workspace)
 
+private final class CoverTaskTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active: Set<ObjectIdentifier> = []
+
+    func insert(_ id: ObjectIdentifier) {
+        lock.lock()
+        active.insert(id)
+        lock.unlock()
+    }
+
+    func contains(_ id: ObjectIdentifier) -> Bool {
+        lock.lock()
+        let result = active.contains(id)
+        lock.unlock()
+        return result
+    }
+
+    func remove(_ id: ObjectIdentifier) -> Bool {
+        lock.lock()
+        let removed = active.remove(id) != nil
+        lock.unlock()
+        return removed
+    }
+}
+
 final class NowPlayingThemeSchemeHandler: NSObject, WKURLSchemeHandler {
     static let scheme = "furina-theme"
+    private static let coverAllowedChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
+
+    private weak var vm: PlayerViewModel?
+    private let taskTracker = CoverTaskTracker()
+
+    init(vm: PlayerViewModel? = nil) {
+        self.vm = vm
+        super.init()
+    }
+
+    static func coverURL(for trackId: String, size: Int = 112, revision: Int = 0, mode: NowPlayingLayoutMode = .auditionDaw) -> String {
+        let b64 = Data(trackId.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let host = (mode == .pptSlide) ? "powerpoint" : "audition"
+        if revision > 0 {
+            return "\(scheme)://\(host)/__furina_cover?id=\(b64)&s=\(size)&v=\(revision)"
+        }
+        return "\(scheme)://\(host)/__furina_cover?id=\(b64)&s=\(size)"
+    }
+
+    private static func decodeBase64URL(_ b64url: String) -> String? {
+        var b64 = b64url
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
 
     private static var themesRootURL: URL? = {
         let fm = FileManager.default
@@ -35,8 +92,17 @@ final class NowPlayingThemeSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         guard let url = urlSchemeTask.request.url,
-              let host = url.host,
-              let root = Self.themesRootURL else {
+              let host = url.host else {
+            urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
+            return
+        }
+
+        if host == "cover" || url.path == "/__furina_cover" {
+            handleCoverRequest(url: url, urlSchemeTask: urlSchemeTask)
+            return
+        }
+
+        guard let root = Self.themesRootURL else {
             urlSchemeTask.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorFileDoesNotExist))
             return
         }
@@ -81,7 +147,138 @@ final class NowPlayingThemeSchemeHandler: NSObject, WKURLSchemeHandler {
         urlSchemeTask.didFinish()
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        _ = taskTracker.remove(ObjectIdentifier(urlSchemeTask))
+    }
+
+    private func handleCoverRequest(url: URL, urlSchemeTask: WKURLSchemeTask) {
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let trackId: String
+        if let encodedId = comps?.queryItems?.first(where: { $0.name == "id" })?.value,
+           let decoded = Self.decodeBase64URL(encodedId) {
+            trackId = decoded
+        } else {
+            var rawPath = url.path
+            while rawPath.hasPrefix("/") { rawPath.removeFirst() }
+            trackId = rawPath
+        }
+        let sizeParam = comps?.queryItems?.first(where: { $0.name == "s" })?.value.flatMap(Int.init) ?? 112
+        let targetDim = max(48, min(600, sizeParam))
+
+        let key = ObjectIdentifier(urlSchemeTask)
+        let tracker = taskTracker
+        tracker.insert(key)
+
+        let cachedImage: NSImage?
+        let track: TrackItem?
+        if let vm = vm {
+            if let img = vm.artworkCache[trackId] {
+                cachedImage = img
+            } else if vm.currentTrack?.id == trackId, let cur = vm.currentArtwork {
+                cachedImage = cur
+            } else if vm.featuredTrack?.id == trackId, let feat = vm.featuredArtwork {
+                cachedImage = feat
+            } else {
+                cachedImage = nil
+            }
+            if vm.currentTrack?.id == trackId {
+                track = vm.currentTrack
+            } else {
+                track = vm.playbackQueue.first(where: { $0.id == trackId })
+                    ?? vm.tracks.first(where: { $0.id == trackId })
+            }
+        } else {
+            cachedImage = nil
+            track = nil
+        }
+
+        Task.detached(priority: .userInitiated) {
+            guard tracker.contains(key) else { return }
+
+            var sourceImage = cachedImage
+            if sourceImage == nil, !trackId.isEmpty {
+                if let diskData = SettingsStore.shared.loadCachedArtwork(for: trackId),
+                   let img = NSImage(data: diskData) {
+                    sourceImage = img
+                } else if let tr = track, tr.isStreaming,
+                          let artStr = tr.artworkURLString, !artStr.isEmpty,
+                          let remoteURL = URL(string: artStr) {
+                    var req = URLRequest(url: remoteURL)
+                    req.timeoutInterval = 8
+                    req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+                    switch tr.providerName {
+                    case "netease": req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+                    case "qqmusic": req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+                    case "bilibili": req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+                    default: break
+                    }
+                    if let (netData, _) = try? await URLSession.shared.data(for: req),
+                       let img = NSImage(data: netData) {
+                        sourceImage = img
+                    }
+                }
+            }
+
+            guard tracker.contains(key) else { return }
+            let jpgData = sourceImage.flatMap { Self.renderJPEGData(from: $0, maxDimension: targetDim) }
+
+            await MainActor.run {
+                guard tracker.remove(key) else { return }
+
+                if let data = jpgData, !data.isEmpty {
+                    let headers: [String: String] = [
+                        "Content-Type": "image/jpeg",
+                        "Content-Length": "\(data.count)",
+                        "Cache-Control": "max-age=300",
+                        "Access-Control-Allow-Origin": "*"
+                    ]
+                    if let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) {
+                        urlSchemeTask.didReceive(resp)
+                    }
+                    urlSchemeTask.didReceive(data)
+                    urlSchemeTask.didFinish()
+                } else if let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: ["Access-Control-Allow-Origin": "*"]) {
+                    urlSchemeTask.didReceive(resp)
+                    urlSchemeTask.didFinish()
+                } else {
+                    urlSchemeTask.didFinish()
+                }
+            }
+        }
+    }
+
+    nonisolated private static func renderJPEGData(from image: NSImage, maxDimension: Int) -> Data? {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let srcW = cg.width
+        let srcH = cg.height
+        guard srcW > 0 && srcH > 0 else { return nil }
+        let target = CGFloat(maxDimension)
+        let scale = min(1.0, target / CGFloat(max(srcW, srcH)))
+        let outW = max(1, Int((CGFloat(srcW) * scale).rounded()))
+        let outH = max(1, Int((CGFloat(srcH) * scale).rounded()))
+
+        let finalCG: CGImage
+        if outW == srcW && outH == srcH {
+            finalCG = cg
+        } else if let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            ctx.interpolationQuality = .high
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+            finalCG = ctx.makeImage() ?? cg
+        } else {
+            finalCG = cg
+        }
+
+        let rep = NSBitmapImageRep(cgImage: finalCG)
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.84])
+    }
 }
 
 // MARK: - NSViewRepresentable WKWebView Host
@@ -96,7 +293,7 @@ struct NowPlayingWebHostView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.setURLSchemeHandler(NowPlayingThemeSchemeHandler(), forURLScheme: NowPlayingThemeSchemeHandler.scheme)
+        config.setURLSchemeHandler(NowPlayingThemeSchemeHandler(vm: vm), forURLScheme: NowPlayingThemeSchemeHandler.scheme)
         let uc = WKUserContentController()
         let bridgeScript = """
         (function() {
@@ -157,7 +354,14 @@ struct NowPlayingWebHostView: NSViewRepresentable {
         private var cancellables: Set<AnyCancellable> = []
         private var lastEnvelopeTrackKey: String = ""
         private var lastLyricsTrackId: String = ""
-        private var coverDataUrlCache: [String: String] = [:]
+        private var lastSentQueueSignature: String = ""
+        private var sentPausedTelemetryForTrackId: String? = nil
+        private var lastPptTelemetryAt: TimeInterval = 0
+        private var coverRevisions: [String: Int] = [:]
+        private var liveStreamPeakHistory: [Float] = []
+        private var liveStreamRmsHistory: [Float] = []
+        private var liveStreamSpecCols: [[UInt8]] = []
+        private var lastLiveEnvelopePushAt: TimeInterval = 0
 
         private static let pptPresetFileURL: URL? = {
             guard let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
@@ -196,6 +400,9 @@ struct NowPlayingWebHostView: NSViewRepresentable {
             currentMode = mode
             dawReady = false
             lastEnvelopeTrackKey = ""
+            lastSentQueueSignature = ""
+            sentPausedTelemetryForTrackId = nil
+            lastPptTelemetryAt = 0
             let urlStr = (mode == .pptSlide)
                 ? "\(NowPlayingThemeSchemeHandler.scheme)://powerpoint/index.html?v=2.0.0"
                 : "\(NowPlayingThemeSchemeHandler.scheme)://audition/index.html?v=2.0.0"
@@ -209,7 +416,22 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
                     guard let self = self, self.dawReady else { return }
+                    self.liveStreamPeakHistory.removeAll()
+                    self.liveStreamRmsHistory.removeAll()
+                    self.liveStreamSpecCols.removeAll()
+                    self.lastEnvelopeTrackKey = ""
+                    self.sentPausedTelemetryForTrackId = nil
                     self.sendFullState()
+                }
+                .store(in: &cancellables)
+
+            vm.$activeLocalAudioURL
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] url in
+                    guard let self = self, self.dawReady, url != nil else { return }
+                    self.lastEnvelopeTrackKey = ""
+                    self.sendEnvelope(force: true)
+                    self.sendAudioStatus()
                 }
                 .store(in: &cancellables)
 
@@ -217,6 +439,7 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
                     guard let self = self, self.dawReady else { return }
+                    self.sentPausedTelemetryForTrackId = nil
                     self.sendPlaybackState()
                 }
                 .store(in: &cancellables)
@@ -241,7 +464,31 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 .debounce(for: .milliseconds(80), scheduler: DispatchQueue.main)
                 .sink { [weak self] _ in
                     guard let self = self, self.dawReady else { return }
+                    if let tid = (self.vm.currentTrack ?? self.vm.tracks.first)?.id {
+                        self.coverRevisions[tid, default: 0] += 1
+                    }
                     self.sendCover()
+                }
+                .store(in: &cancellables)
+
+            vm.$currentArtwork
+                .debounce(for: .milliseconds(50), scheduler: DispatchQueue.main)
+                .sink { [weak self] img in
+                    guard let self = self, self.dawReady, img != nil else { return }
+                    if let tid = (self.vm.currentTrack ?? self.vm.tracks.first)?.id {
+                        self.coverRevisions[tid, default: 0] += 1
+                    }
+                    self.sendCover()
+                }
+                .store(in: &cancellables)
+
+            vm.$settings
+                .map(\.language)
+                .removeDuplicates()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] lang in
+                    guard let self = self, self.dawReady else { return }
+                    self.sendLanguageUpdate(lang)
                 }
                 .store(in: &cancellables)
         }
@@ -283,7 +530,7 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 sendSystemFonts()
 
             case "furinaplayer:audition:getQueue", "furinaplayer:powerpoint:getQueue":
-                sendQueue()
+                sendQueue(force: true)
 
             case "furinaplayer:audition:getCover", "furinaplayer:powerpoint:getCover":
                 sendCover()
@@ -399,6 +646,7 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 sendPlaybackState()
             case "seek":
                 if let sec = (payload["positionSeconds"] as? NSNumber)?.doubleValue ?? (payload["time"] as? NSNumber)?.doubleValue {
+                    sentPausedTelemetryForTrackId = nil
                     vm.commitSeek(to: sec)
                 }
             case "setVolume":
@@ -407,15 +655,19 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                     vm.setVolume(Float(max(0.0, min(1.0, norm))))
                 }
             case "cycleRepeat":
-                vm.isRepeatEnabled.toggle()
+                vm.cyclePlaybackMode()
                 sendPlaybackState()
             case "setRepeat":
                 if let mode = payload["mode"] as? String {
-                    vm.isRepeatEnabled = (mode != "off")
+                    switch mode {
+                    case "one": vm.playbackMode = .singleLoop
+                    case "all": vm.playbackMode = .listLoop
+                    default: vm.playbackMode = .sequential
+                    }
                     sendPlaybackState()
                 }
             case "toggleShuffle":
-                vm.isShuffleEnabled.toggle()
+                vm.playbackMode = (vm.playbackMode == .shuffle) ? .listLoop : .shuffle
                 sendPlaybackState()
             case "playIndex":
                 if let idx = (payload["index"] as? NSNumber)?.intValue {
@@ -435,7 +687,20 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                     vm.playbackQueue.append(match)
                 }
             case "lyrics:get":
-                sendLyrics()
+                if let (track, lines) = resolveLyricsAndTrack() {
+                    let payloadDict = buildCurrentLyricsDict(track: track, lines: lines)
+                    sendLyrics(resolvedTrack: track, resolvedLines: lines, prebuiltDict: payloadDict)
+                    if !requestId.isEmpty {
+                        postToWeb([
+                            "protocolVersion": 1,
+                            "type": "furinaplayer:workshop-ui:result",
+                            "requestId": requestId,
+                            "ok": true,
+                            "lyrics": payloadDict
+                        ])
+                        return
+                    }
+                }
             case "vst3:toggleRack", "vst3:openPluginManager":
                 vm.selectedTab = .dsp
                 vm.selectedDspSection = SoundGainSection.plugins.rawValue
@@ -479,44 +744,65 @@ struct NowPlayingWebHostView: NSViewRepresentable {
             }
         }
 
-        private func sendFullState() {
-            let track = vm.currentTrack ?? vm.tracks.first
-            let tid = track?.id ?? ""
-            let coverUrl = resizedCoverDataUrl(for: track) ?? ""
-
+        private func sendLanguageUpdate(_ lang: String) {
             postToWeb([
                 "protocolVersion": 1,
-                "type": "furinaplayer:workshop-ui:init",
-                "language": "zh-CN",
+                "type": "furinaplayer:workshop-ui:appearance",
+                "language": lang,
                 "appearance": [
                     "accent": currentMode == .pptSlide ? "#c43e1c" : "#00e5ff",
                     "accentText": "#000000",
                     "tone": "dark",
-                    "language": "zh-CN"
+                    "language": lang
+                ]
+            ])
+            if vm.currentTrack == nil && vm.tracks.isEmpty {
+                sendFullState()
+            }
+        }
+
+        private func sendFullState() {
+            let track = vm.currentTrack ?? vm.tracks.first
+            let tid = track?.id ?? ""
+            let coverUrl = stageCoverURL(for: track)
+            let lang = vm.settings.language
+
+            postToWeb([
+                "protocolVersion": 1,
+                "type": "furinaplayer:workshop-ui:init",
+                "language": lang,
+                "appearance": [
+                    "accent": currentMode == .pptSlide ? "#c43e1c" : "#00e5ff",
+                    "accentText": "#000000",
+                    "tone": "dark",
+                    "language": lang
                 ]
             ])
 
             if !coverUrl.isEmpty {
-                postToWeb(["type": "furinaplayer:powerpoint:coverData", "coverDataUrl": coverUrl, "trackId": tid])
-                postToWeb(["type": "furinaplayer:audition:coverData", "coverDataUrl": coverUrl, "trackId": tid])
+                if currentMode == .pptSlide {
+                    postToWeb(["type": "furinaplayer:powerpoint:coverData", "coverDataUrl": coverUrl, "trackId": tid])
+                } else if currentMode == .auditionDaw {
+                    postToWeb(["type": "furinaplayer:audition:coverData", "coverDataUrl": coverUrl, "trackId": tid])
+                }
             }
 
             let dur = vm.duration > 0 ? vm.duration : (track?.durationSeconds ?? 0)
             postToWeb([
                 "protocolVersion": 1,
                 "type": "furinaplayer:workshop-ui:state",
-                "language": "zh-CN",
+                "language": lang,
                 "playback": [
                     "state": vm.isPlaying ? "playing" : "paused",
                     "currentTrackId": tid,
                     "positionSeconds": vm.currentTime,
                     "volume": Double(vm.settings.volume),
-                    "repeatMode": vm.isRepeatEnabled ? "all" : "off",
-                    "shuffle": vm.isShuffleEnabled
+                    "repeatMode": vm.playbackMode == .singleLoop ? "one" : (vm.playbackMode == .listLoop ? "all" : "off"),
+                    "shuffle": vm.playbackMode == .shuffle
                 ],
                 "currentTrack": [
                     "id": tid,
-                    "title": track?.title ?? "等待播放…",
+                    "title": track?.title ?? Loc.t("等待播放…", "Waiting for playback..."),
                     "artist": track?.artist ?? "",
                     "album": track?.album ?? "",
                     "durationSeconds": dur,
@@ -526,8 +812,10 @@ struct NowPlayingWebHostView: NSViewRepresentable {
 
             sendAudioStatus()
             sendLyrics()
-            sendQueue()
-            sendEnvelope(force: false)
+            sendQueue(force: true)
+            if currentMode == .auditionDaw {
+                sendEnvelope(force: false)
+            }
             sendClockSnapshot()
         }
 
@@ -536,13 +824,13 @@ struct NowPlayingWebHostView: NSViewRepresentable {
             postToWeb([
                 "protocolVersion": 1,
                 "type": "furinaplayer:workshop-ui:state",
-                "language": "zh-CN",
+                "language": vm.settings.language,
                 "playback": [
                     "state": vm.isPlaying ? "playing" : "paused",
                     "currentTrackId": tid,
                     "volume": Double(vm.settings.volume),
-                    "repeatMode": vm.isRepeatEnabled ? "all" : "off",
-                    "shuffle": vm.isShuffleEnabled
+                    "repeatMode": vm.playbackMode == .singleLoop ? "one" : (vm.playbackMode == .listLoop ? "all" : "off"),
+                    "shuffle": vm.playbackMode == .shuffle
                 ]
             ])
         }
@@ -550,24 +838,37 @@ struct NowPlayingWebHostView: NSViewRepresentable {
         private func sendCover() {
             let track = vm.currentTrack ?? vm.tracks.first
             let tid = track?.id ?? ""
-            guard let url = resizedCoverDataUrl(for: track), !url.isEmpty else { return }
-            postToWeb(["type": "furinaplayer:powerpoint:coverData", "coverDataUrl": url, "trackId": tid])
-            postToWeb(["type": "furinaplayer:audition:coverData", "coverDataUrl": url, "trackId": tid])
-        }
-
-        private func sendLyrics() {
-            let track = vm.currentTrack ?? vm.tracks.first
-            guard let track = track else { return }
-            if vm.currentTrack?.id != track.id && lastLyricsTrackId != track.id {
-                lastLyricsTrackId = track.id
-                let lines = LyricParser.loadSidecarLyrics(for: track.fileURL)
-                pushLyricsPayload(track: track, lines: lines)
-                return
+            let url = stageCoverURL(for: track)
+            guard !url.isEmpty else { return }
+            if currentMode == .pptSlide {
+                postToWeb(["type": "furinaplayer:powerpoint:coverData", "coverDataUrl": url, "trackId": tid])
+            } else if currentMode == .auditionDaw {
+                postToWeb(["type": "furinaplayer:audition:coverData", "coverDataUrl": url, "trackId": tid])
             }
-            pushLyricsPayload(track: track, lines: vm.currentLyrics)
         }
 
-        private func pushLyricsPayload(track: TrackItem, lines: [LyricLineItem]) {
+        private func resolveLyricsAndTrack() -> (TrackItem, [LyricLineItem])? {
+            guard let track = vm.currentTrack ?? vm.featuredTrack ?? vm.tracks.first else { return nil }
+            let lines: [LyricLineItem]
+            if vm.currentTrack?.id == track.id && !vm.currentLyrics.isEmpty {
+                lines = vm.currentLyrics
+            } else if vm.currentTrack == nil && !vm.currentLyrics.isEmpty {
+                lines = vm.currentLyrics
+            } else if !track.isStreaming {
+                lines = LyricParser.loadLyrics(for: track.fileURL)
+                if lines.isEmpty && lastLyricsTrackId != track.id {
+                    lastLyricsTrackId = track.id
+                }
+            } else {
+                lines = vm.currentLyrics
+                if lines.isEmpty {
+                    vm.ensureLyricsLoadedIfNeeded(for: track)
+                }
+            }
+            return (track, lines)
+        }
+
+        private func buildCurrentLyricsDict(track: TrackItem, lines: [LyricLineItem]) -> [String: Any] {
             let lineObjs: [[String: Any]] = lines.map { l in
                 var dict: [String: Any] = [
                     "timeMs": Int64(l.timeSeconds * 1000.0),
@@ -578,21 +879,52 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 }
                 return dict
             }
+            let hasTiming = lines.contains { $0.timeSeconds > 0.05 }
             let dur = vm.duration > 0 ? vm.duration : track.durationSeconds
+            return [
+                "kind": lineObjs.isEmpty ? "empty" : (hasTiming ? "synced" : "plain"),
+                "mode": hasTiming ? "line" : "plain",
+                "title": track.title,
+                "artist": track.artist,
+                "album": track.album,
+                "durationSeconds": dur,
+                "lines": lineObjs
+            ]
+        }
+
+        private func sendLyrics(resolvedTrack: TrackItem? = nil, resolvedLines: [LyricLineItem]? = nil, prebuiltDict: [String: Any]? = nil) {
+            let track: TrackItem
+            let lines: [LyricLineItem]
+            if let rt = resolvedTrack, let rl = resolvedLines {
+                track = rt
+                lines = rl
+            } else if let resolved = resolveLyricsAndTrack() {
+                track = resolved.0
+                lines = resolved.1
+            } else {
+                return
+            }
+            let lyricsDict = prebuiltDict ?? buildCurrentLyricsDict(track: track, lines: lines)
+            lastLyricsTrackId = track.id
             postToWeb([
                 "protocolVersion": 1,
                 "type": "furinaplayer:workshop-ui:lyrics",
                 "trackId": track.id,
-                "lyrics": [
-                    "kind": lineObjs.isEmpty ? "empty" : "synced",
-                    "mode": "line",
-                    "title": track.title,
-                    "artist": track.artist,
-                    "album": track.album,
-                    "durationSeconds": dur,
-                    "lines": lineObjs
-                ]
+                "lyrics": lyricsDict
             ])
+            if currentMode == .pptSlide {
+                postToWeb([
+                    "type": "furinaplayer:powerpoint:lyricsData",
+                    "trackId": track.id,
+                    "lyrics": lyricsDict
+                ])
+            } else if currentMode == .auditionDaw {
+                postToWeb([
+                    "type": "furinaplayer:audition:lyricsData",
+                    "trackId": track.id,
+                    "lyrics": lyricsDict
+                ])
+            }
         }
 
         private func sendAudioStatus() {
@@ -606,42 +938,53 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 ?? "CoreAudio Output"
             let outMode = vm.settings.outputMode == .coreAudioExclusive ? "CoreAudio Exclusive (Hog)" : "CoreAudio Shared"
 
-            postToWeb([
-                "type": "furinaplayer:powerpoint:audioStatus",
-                "status": [
-                    "codec": codec,
-                    "sampleRate": outSr,
-                    "fileSampleRate": fileSr,
-                    "bitDepth": 32,
-                    "bitrate": codec == "FLAC" ? 1411 : 320,
-                    "channels": 2,
-                    "outputDevice": outMode
-                ]
-            ])
-
-            postToWeb([
-                "type": "furinaplayer:audition:audioStatus",
-                "status": [
-                    "codec": codec,
-                    "sampleRate": outSr,
-                    "fileSampleRate": fileSr,
-                    "actualDeviceSampleRate": outSr,
-                    "bitrate": codec == "FLAC" ? 1411000 : 320000,
-                    "bitDepth": 32,
-                    "channels": 2,
-                    "outputDeviceName": devName,
-                    "outputMode": outMode
-                ]
-            ])
+            if currentMode == .pptSlide {
+                postToWeb([
+                    "type": "furinaplayer:powerpoint:audioStatus",
+                    "status": [
+                        "codec": codec,
+                        "sampleRate": outSr,
+                        "fileSampleRate": fileSr,
+                        "bitDepth": 32,
+                        "bitrate": codec == "FLAC" ? 1411 : 320,
+                        "channels": 2,
+                        "outputDevice": outMode
+                    ]
+                ])
+            } else if currentMode == .auditionDaw {
+                postToWeb([
+                    "type": "furinaplayer:audition:audioStatus",
+                    "status": [
+                        "codec": codec,
+                        "sampleRate": outSr,
+                        "fileSampleRate": fileSr,
+                        "actualDeviceSampleRate": outSr,
+                        "bitrate": codec == "FLAC" ? 1411000 : 320000,
+                        "bitDepth": 32,
+                        "channels": 2,
+                        "outputDeviceName": devName,
+                        "outputMode": outMode
+                    ]
+                ])
+            }
         }
 
-        private func sendQueue() {
+        private func sendQueue(force: Bool = false) {
             let list = vm.playbackQueue.isEmpty ? vm.tracks : vm.playbackQueue
             let curTid = (vm.currentTrack ?? list.first)?.id ?? ""
+            let prefixList = Array(list.prefix(120))
+            let sig = "\(currentMode?.rawValue ?? "")|\(curTid)|\(prefixList.map(\.id).joined(separator: ","))"
+            if !force && sig == lastSentQueueSignature {
+                return
+            }
+            lastSentQueueSignature = sig
+
             var items: [[String: Any]] = []
-            for (i, t) in list.prefix(120).enumerated() {
+            items.reserveCapacity(prefixList.count)
+            let activeMode = currentMode ?? .auditionDaw
+            for (i, t) in prefixList.enumerated() {
                 let qid = "q_\(i)"
-                let cover = resizedCoverDataUrl(for: t) ?? ""
+                let cover = NowPlayingThemeSchemeHandler.coverURL(for: t.id, size: 112, mode: activeMode)
                 items.append([
                     "queueId": qid,
                     "id": t.id,
@@ -656,13 +999,16 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 ])
             }
 
-            postToWeb(["type": "furinaplayer:audition:queueData", "items": items])
-            postToWeb(["type": "furinaplayer:powerpoint:queueData", "items": items])
+            if currentMode == .auditionDaw {
+                postToWeb(["type": "furinaplayer:audition:queueData", "items": items])
+            } else if currentMode == .pptSlide {
+                postToWeb(["type": "furinaplayer:powerpoint:queueData", "items": items])
+            }
             let curQid = items.first(where: { ($0["id"] as? String) == curTid })?["queueId"] as? String ?? items.first?["queueId"] as? String ?? ""
             postToWeb([
                 "protocolVersion": 1,
                 "type": "furinaplayer:workshop-ui:state",
-                "language": "zh-CN",
+                "language": vm.settings.language,
                 "queue": [
                     "items": items,
                     "currentQueueId": curQid
@@ -672,14 +1018,14 @@ struct NowPlayingWebHostView: NSViewRepresentable {
 
         private func sendEnvelope(force: Bool) {
             guard currentMode == .auditionDaw,
-                  let track = vm.currentTrack ?? vm.tracks.first,
-                  !track.isStreaming else { return }
-            let key = "\(track.id)|\(track.filePath)"
+                  let track = vm.currentTrack ?? vm.tracks.first else { return }
+            let targetURL: URL? = vm.activeLocalAudioURL ?? (track.isStreaming ? nil : track.fileURL)
+            guard let url = targetURL else { return }
+            let key = "\(track.id)|\(url.path)"
             if !force && key == lastEnvelopeTrackKey { return }
             lastEnvelopeTrackKey = key
 
             let bridge = vm.audioBridge
-            let url = track.fileURL
             let tid = track.id
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let env = bridge.computeAuditionEnvelope(at: url, bucketCount: 4096) else { return }
@@ -728,18 +1074,82 @@ struct NowPlayingWebHostView: NSViewRepresentable {
 
         private func pushLiveTelemetry() {
             guard dawReady, currentMode == .auditionDaw || currentMode == .pptSlide else { return }
-            sendClockSnapshot()
 
             let track = vm.currentTrack ?? vm.tracks.first
             let tid = track?.id ?? ""
             let playing = vm.isPlaying
-            let peakDb = playing ? Double(max(vm.peakLeftDb, vm.peakRightDb)) : -90.0
-            let rmsDb = playing ? Double(0.5 * (vm.rmsLeftDb + vm.rmsRightDb)) : -90.0
-            let balance = playing ? Double(vm.stereoBalance) : 0.0
-            let correlation = playing ? Double(vm.phaseCorrelation) : 1.0
-            let energy = playing ? max(0.0, min(1.0, (rmsDb + 60.0) / 60.0)) : 0.0
-            let bands: [Float] = playing ? vm.spectrumBins : []
-            let vectorPoints: [Float] = playing ? vm.vectorPoints : []
+
+            if !playing {
+                if sentPausedTelemetryForTrackId == tid {
+                    return
+                }
+                sentPausedTelemetryForTrackId = tid
+                sendClockSnapshot()
+                postToWeb([
+                    "protocolVersion": 1,
+                    "type": "furinaplayer:workshop-ui:audio",
+                    "trackId": tid,
+                    "levels": [
+                        "peakDb": -90.0,
+                        "rmsDb": -90.0,
+                        "truePeakDb": -90.0,
+                        "balance": 0.0,
+                        "correlation": 1.0
+                    ],
+                    "spectrum": [
+                        "bands": [Float](),
+                        "energy": 0.0,
+                        "balance": 0.0,
+                        "correlation": 1.0,
+                        "vectorPoints": [Float]()
+                    ]
+                ])
+                return
+            }
+
+            sentPausedTelemetryForTrackId = nil
+            let nowSec = Date().timeIntervalSince1970
+
+            if currentMode == .pptSlide {
+                guard nowSec - lastPptTelemetryAt >= 0.095 else { return }
+                lastPptTelemetryAt = nowSec
+                sendClockSnapshot()
+                let peakDb = Double(max(vm.peakLeftDb, vm.peakRightDb))
+                let rmsDb = Double(0.5 * (vm.rmsLeftDb + vm.rmsRightDb))
+                let balance = Double(vm.stereoBalance)
+                let correlation = Double(vm.phaseCorrelation)
+                let energy = max(0.0, min(1.0, (rmsDb + 60.0) / 60.0))
+                postToWeb([
+                    "protocolVersion": 1,
+                    "type": "furinaplayer:workshop-ui:audio",
+                    "trackId": tid,
+                    "levels": [
+                        "peakDb": peakDb,
+                        "rmsDb": rmsDb,
+                        "truePeakDb": Double(vm.truePeakDb),
+                        "balance": balance,
+                        "correlation": correlation
+                    ],
+                    "spectrum": [
+                        "bands": [Float](),
+                        "energy": energy,
+                        "balance": balance,
+                        "correlation": correlation,
+                        "vectorPoints": [Float]()
+                    ]
+                ])
+                return
+            }
+
+            sendClockSnapshot()
+
+            let peakDb = Double(max(vm.peakLeftDb, vm.peakRightDb))
+            let rmsDb = Double(0.5 * (vm.rmsLeftDb + vm.rmsRightDb))
+            let balance = Double(vm.stereoBalance)
+            let correlation = Double(vm.phaseCorrelation)
+            let energy = max(0.0, min(1.0, (rmsDb + 60.0) / 60.0))
+            let bands: [Float] = vm.spectrumBins
+            let vectorPoints: [Float] = vm.vectorPoints
 
             postToWeb([
                 "protocolVersion": 1,
@@ -748,7 +1158,7 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 "levels": [
                     "peakDb": peakDb,
                     "rmsDb": rmsDb,
-                    "truePeakDb": playing ? Double(vm.truePeakDb) : -90.0,
+                    "truePeakDb": Double(vm.truePeakDb),
                     "balance": balance,
                     "correlation": correlation
                 ],
@@ -760,6 +1170,50 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                     "vectorPoints": vectorPoints
                 ]
             ])
+
+            // When playing an uncached remote AVPlayer stream (no local file for full pre-scan),
+            // synthesize a live rolling waveform + spectrogram envelope feed from real-time Insight telemetry.
+            if let track = track,
+               track.isStreaming,
+               vm.activeLocalAudioURL == nil {
+                let pkLin = Float(min(1.0, max(0.01, pow(10.0, peakDb / 20.0))))
+                let rmLin = Float(min(1.0, max(0.005, pow(10.0, rmsDb / 20.0))))
+                liveStreamPeakHistory.append(pkLin)
+                liveStreamRmsHistory.append(rmLin)
+                if liveStreamPeakHistory.count > 256 { liveStreamPeakHistory.removeFirst() }
+                if liveStreamRmsHistory.count > 256 { liveStreamRmsHistory.removeFirst() }
+
+                let colBins: [UInt8] = (0..<64).map { b in
+                    let v = b < bands.count ? bands[b] : 0
+                    return UInt8(min(255, max(0, Int(v * 255.0))))
+                }
+                liveStreamSpecCols.append(colBins)
+                if liveStreamSpecCols.count > 256 { liveStreamSpecCols.removeFirst() }
+
+                if nowSec - lastLiveEnvelopePushAt >= 1.0 && liveStreamPeakHistory.count >= 4 {
+                    lastLiveEnvelopePushAt = nowSec
+                    let cols = liveStreamSpecCols.count
+                    var flatSpec = Data(capacity: cols * 64)
+                    for c in liveStreamSpecCols { flatSpec.append(contentsOf: c) }
+                    let specB64 = flatSpec.base64EncodedString()
+                    postToWeb([
+                        "protocolVersion": 1,
+                        "type": "furinaplayer:audition:envelopeData",
+                        "trackId": tid,
+                        "p": liveStreamPeakHistory,
+                        "r": liveStreamRmsHistory,
+                        "lMin": liveStreamPeakHistory,
+                        "lMax": liveStreamPeakHistory,
+                        "rMin": liveStreamPeakHistory,
+                        "rMax": liveStreamPeakHistory,
+                        "specCols": cols,
+                        "specBins": 64,
+                        "sampleRate": Int(max(44100.0, vm.activeSampleRate)),
+                        "specL": specB64,
+                        "specR": specB64
+                    ])
+                }
+            }
         }
 
         private func sendPptPreset() {
@@ -787,14 +1241,20 @@ struct NowPlayingWebHostView: NSViewRepresentable {
         }
 
         private func resolveAndPushQueueCover(trackId: String, queueId: String, rawUrl: String) {
-            if let track = vm.tracks.first(where: { $0.id == trackId }) ?? vm.playbackQueue.first(where: { $0.id == trackId }),
-               let dataUrl = resizedCoverDataUrl(for: track) {
+            let match = vm.tracks.first(where: { $0.id == trackId }) ?? vm.playbackQueue.first(where: { $0.id == trackId })
+            if let track = match {
+                vm.preloadArtwork(for: track)
+                let coverUrl = NowPlayingThemeSchemeHandler.coverURL(
+                    for: track.id,
+                    size: 112,
+                    mode: currentMode ?? .pptSlide
+                )
                 postToWeb([
                     "type": "furinaplayer:powerpoint:queueCoverItem",
                     "trackId": trackId,
                     "queueId": queueId,
                     "rawUrl": rawUrl,
-                    "coverDataUrl": dataUrl
+                    "coverDataUrl": coverUrl
                 ])
             }
         }
@@ -807,26 +1267,26 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 "artist": t.artist,
                 "album": t.album,
                 "durationSeconds": t.durationSeconds,
-                "coverUrl": resizedCoverDataUrl(for: t) ?? ""
+                "coverUrl": NowPlayingThemeSchemeHandler.coverURL(for: t.id, size: 112, mode: currentMode ?? .auditionDaw)
             ]
         }
 
-        private func resizedCoverDataUrl(for track: TrackItem?) -> String? {
-            guard let track = track else { return nil }
-            if let cached = coverDataUrlCache[track.id] { return cached }
-            guard let img = vm.artworkCache[track.id] ?? vm.currentArtwork else { return nil }
-            let targetSize = NSSize(width: 480, height: 480)
-            let resized = NSImage(size: targetSize)
-            resized.lockFocus()
-            NSGraphicsContext.current?.imageInterpolation = .high
-            img.draw(in: NSRect(origin: .zero, size: targetSize), from: NSRect(origin: .zero, size: img.size), operation: .copy, fraction: 1.0)
-            resized.unlockFocus()
-            guard let tiff = resized.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff),
-                  let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.86]) else { return nil }
-            let urlStr = "data:image/jpeg;base64," + jpg.base64EncodedString()
-            coverDataUrlCache[track.id] = urlStr
-            return urlStr
+        private func hasAvailableArtwork(for track: TrackItem?) -> Bool {
+            guard let track = track else { return false }
+            if vm.artworkCache[track.id] != nil { return true }
+            if vm.currentTrack?.id == track.id && vm.currentArtwork != nil { return true }
+            if vm.featuredTrack?.id == track.id && vm.featuredArtwork != nil { return true }
+            return false
+        }
+
+        private func stageCoverURL(for track: TrackItem?) -> String {
+            guard let track = track, hasAvailableArtwork(for: track) else { return "" }
+            return NowPlayingThemeSchemeHandler.coverURL(
+                for: track.id,
+                size: 480,
+                revision: coverRevisions[track.id] ?? 0,
+                mode: currentMode ?? .auditionDaw
+            )
         }
     }
 }

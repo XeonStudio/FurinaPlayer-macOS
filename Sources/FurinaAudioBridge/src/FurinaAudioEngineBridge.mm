@@ -2,7 +2,9 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <AudioUnit/AudioUnit.h>
 #import <Accelerate/Accelerate.h>
+#import <MediaToolbox/MediaToolbox.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <os/lock.h>
 #include <atomic>
 #include <vector>
 #include <algorithm>
@@ -15,10 +17,23 @@
 @implementation FurinaAuditionEnvelope
 @end
 
+@interface FurinaTapHolder : NSObject
+@property (nonatomic, weak) FurinaAudioEngineBridge *bridge;
+@end
+
+@implementation FurinaTapHolder
+@end
+
 @interface FurinaAudioEngineBridge () {
+@public
     FurinaDspEngine *_dsp;
+    os_unfair_lock _renderLock;
+    std::atomic<bool> _bridgeAlive;
+@private
     FurinaSrcResampler *_srcResampler;
     AudioComponentInstance _outputUnit;
+    AudioComponentInstance _timePitchUnit;
+    double _timePitchRate;
     AudioDeviceID _activeDeviceID;
     BOOL _hogModeAcquired;
     pid_t _hogPid;
@@ -30,6 +45,16 @@
     std::atomic<bool> _playing;
     std::atomic<bool> _endedNotified;
     std::atomic<float> _volumeAtom;
+    std::atomic<float> _playbackRateAtom;
+    std::atomic<float> _pitchSemitonesAtom;
+    std::atomic<bool> _crossfadeEnabledAtom;
+    std::atomic<float> _fadeDurationAtom;
+    std::atomic<float> _fadeTargetAtom;
+    float _fadeGain;
+    double _tpSamplePos;
+    std::vector<float> _tpInScratch;
+    std::vector<float> _tpOutL;
+    std::vector<float> _tpOutR;
     double _sampleRate;
     double _targetOutputSampleRate;
 
@@ -49,10 +74,41 @@
 
     IOPMAssertionID _sleepAssertionID;
     BOOL _hasSleepAssertion;
+
+    // Independent Audio Editor state & isolated AVAudioEngine preview
+    std::vector<float> _editorPcmBuffer;
+    std::vector<std::vector<float>> _editorUndoStack;
+    std::vector<std::vector<float>> _editorRedoStack;
+    double _editorSampleRate;
+    int32_t _editorChannels;
+    std::atomic<int64_t> _editorTotalFrames;
+    std::atomic<int64_t> _editorPlayheadFrame;
+    std::atomic<bool> _editorPlaying;
+    std::atomic<bool> _editorInsightDirty;
+    FurinaDspEngine *_editorDsp;
+    os_unfair_lock _editorRenderLock;
+    std::vector<float> _editorPreviewScratch;
+    AVAudioEngine *_editorAudioEngine;
+    AVAudioSourceNode *_editorSourceNode;
+    AVAudioUnitTimePitch *_editorTimePitch;
+    double _editorEngineSampleRate;
 }
 @end
 
+static BOOL DecodeStereoPcmFromURL(NSURL *url, std::vector<float> &outPcm, double &outSampleRate, int32_t *outChannels, NSError **error);
+static BOOL WriteStereoWavToURL(NSURL *destURL, const std::vector<float> &pcm, double sr, NSError **error);
+static FurinaAuditionEnvelope *ComputeAuditionEnvelopeFromPcm(const std::vector<float> &pcm, double srcSr, NSInteger bucketCount);
+
 static OSStatus FurinaRenderCallback(
+    void *inRefCon,
+    AudioUnitRenderActionFlags *ioActionFlags,
+    const AudioTimeStamp *inTimeStamp,
+    UInt32 inBusNumber,
+    UInt32 inNumberFrames,
+    AudioBufferList *ioData
+);
+
+static OSStatus FurinaTimePitchInputCallback(
     void *inRefCon,
     AudioUnitRenderActionFlags *ioActionFlags,
     const AudioTimeStamp *inTimeStamp,
@@ -84,6 +140,8 @@ static OSStatus FurinaRenderCallback(
         _srcOutStagingFrames = 0;
 
         _outputUnit = nullptr;
+        _timePitchUnit = nullptr;
+        _timePitchRate = 0.0;
         _activeDeviceID = kAudioObjectUnknown;
         _hogModeAcquired = NO;
         _hogPid = -1;
@@ -93,16 +151,62 @@ static OSStatus FurinaRenderCallback(
         _endedNotified.store(false);
         _volumeAtom.store(0.85f);
         _volume = 0.85f;
+        _playbackRateAtom.store(1.0f);
+        _playbackRate = 1.0f;
+        _pitchSemitonesAtom.store(0.0f);
+        _pitchSemitones = 0.0f;
+        _crossfadeEnabledAtom.store(false);
+        _crossfadeEnabled = NO;
+        _fadeDurationAtom.store(0.65f);
+        _fadeDurationSeconds = 0.65f;
+        _fadeTargetAtom.store(1.0f);
+        _fadeGain = 1.0f;
+        _tpSamplePos = 0.0;
+        _tpInScratch.assign(32768 * 2, 0.0f);
+        _tpOutL.assign(32768, 0.0f);
+        _tpOutR.assign(32768, 0.0f);
         _sleepAssertionID = 0;
         _hasSleepAssertion = NO;
+        _renderLock = OS_UNFAIR_LOCK_INIT;
+        _bridgeAlive.store(true, std::memory_order_release);
+
+        _editorSampleRate = 48000.0;
+        _editorChannels = 2;
+        _editorTotalFrames.store(0);
+        _editorPlayheadFrame.store(0);
+        _editorPlaying.store(false);
+        _editorInsightDirty.store(false);
+        _editorDsp = furina_dsp_create(48000);
+        _editorRenderLock = OS_UNFAIR_LOCK_INIT;
+        _editorPreviewScratch.assign(16384 * 2, 0.0f);
+        _editorEngineSampleRate = 0.0;
     }
     return self;
 }
 
 - (void)dealloc {
+    _bridgeAlive.store(false, std::memory_order_release);
+    [self editorStopPreview];
+    if (_editorAudioEngine) {
+        [_editorAudioEngine stop];
+        _editorAudioEngine = nil;
+        _editorSourceNode = nil;
+        _editorTimePitch = nil;
+    }
+    os_unfair_lock_lock(&_editorRenderLock);
+    _editorPcmBuffer.clear();
+    _editorUndoStack.clear();
+    _editorRedoStack.clear();
+    if (_editorDsp) {
+        furina_dsp_destroy(_editorDsp);
+        _editorDsp = nullptr;
+    }
+    os_unfair_lock_unlock(&_editorRenderLock);
+
     [self stop];
     [self teardownAudioUnit];
-    [self setKeepAwake:NO];
+    os_unfair_lock_lock(&_renderLock);
+    _pcmBuffer.clear();
     if (_srcResampler) {
         furina_src_destroy(_srcResampler);
         _srcResampler = nullptr;
@@ -111,6 +215,8 @@ static OSStatus FurinaRenderCallback(
         furina_dsp_destroy(_dsp);
         _dsp = nullptr;
     }
+    os_unfair_lock_unlock(&_renderLock);
+    [self setKeepAwake:NO];
 }
 
 - (FurinaDspEngine *)dspEngine {
@@ -240,13 +346,73 @@ static OSStatus FurinaRenderCallback(
     }
 }
 
+- (void)teardownTimePitchUnit {
+    if (_timePitchUnit) {
+        AURenderCallbackStruct nullCb = {};
+        AudioUnitSetProperty(_timePitchUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &nullCb, sizeof(nullCb));
+        AudioUnitUninitialize(_timePitchUnit);
+        AudioComponentInstanceDispose(_timePitchUnit);
+        _timePitchUnit = nullptr;
+        _timePitchRate = 0.0;
+    }
+}
+
+- (void)setupTimePitchWithSampleRate:(double)sampleRate {
+    if (sampleRate <= 0) return;
+    if (_timePitchUnit && std::fabs(_timePitchRate - sampleRate) < 1.0) return;
+    [self teardownTimePitchUnit];
+
+    AudioComponentDescription desc = {};
+    desc.componentType = kAudioUnitType_FormatConverter;
+    desc.componentSubType = kAudioUnitSubType_NewTimePitch;
+    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+    AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+    if (!comp) return;
+    AudioComponentInstance unit = nullptr;
+    if (AudioComponentInstanceNew(comp, &unit) != noErr || !unit) return;
+
+    AudioStreamBasicDescription asbd = {};
+    asbd.mSampleRate = sampleRate;
+    asbd.mFormatID = kAudioFormatLinearPCM;
+    asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
+    asbd.mBytesPerPacket = sizeof(float);
+    asbd.mFramesPerPacket = 1;
+    asbd.mBytesPerFrame = sizeof(float);
+    asbd.mChannelsPerFrame = 2;
+    asbd.mBitsPerChannel = 32;
+
+    if (AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &asbd, sizeof(asbd)) != noErr ||
+        AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &asbd, sizeof(asbd)) != noErr) {
+        AudioComponentInstanceDispose(unit);
+        return;
+    }
+
+    AURenderCallbackStruct cb = {};
+    cb.inputProc = FurinaTimePitchInputCallback;
+    cb.inputProcRefCon = (__bridge void *)self;
+    if (AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb)) != noErr ||
+        AudioUnitInitialize(unit) != noErr) {
+        AudioComponentInstanceDispose(unit);
+        return;
+    }
+
+    _timePitchUnit = unit;
+    _timePitchRate = sampleRate;
+    AudioUnitSetParameter(unit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, _playbackRateAtom.load(std::memory_order_acquire), 0);
+    AudioUnitSetParameter(unit, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0, _pitchSemitonesAtom.load(std::memory_order_acquire) * 100.0f, 0);
+}
+
 - (void)teardownAudioUnit {
+    _playing.store(false, std::memory_order_release);
     if (_outputUnit) {
         AudioOutputUnitStop(_outputUnit);
+        AURenderCallbackStruct nullCb = {};
+        AudioUnitSetProperty(_outputUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &nullCb, sizeof(nullCb));
         AudioUnitUninitialize(_outputUnit);
         AudioComponentInstanceDispose(_outputUnit);
         _outputUnit = nullptr;
     }
+    [self teardownTimePitchUnit];
     [self releaseHogMode];
 }
 
@@ -351,6 +517,7 @@ static OSStatus FurinaRenderCallback(
         return NO;
     }
 
+    [self setupTimePitchWithSampleRate:sampleRate];
     return YES;
 }
 
@@ -411,6 +578,7 @@ static OSStatus FurinaRenderCallback(
 
     ExtAudioFileDispose(extFile);
 
+    os_unfair_lock_lock(&_renderLock);
     _sampleRate = targetSR;
     double desiredOutRate = [self resolveDesiredOutputSampleRate];
     _targetOutputSampleRate = desiredOutRate;
@@ -431,6 +599,7 @@ static OSStatus FurinaRenderCallback(
     _totalFrames.store((int64_t)(_pcmBuffer.size() / 2), std::memory_order_release);
     _playheadFrame.store(0, std::memory_order_release);
     _endedNotified.store(false, std::memory_order_release);
+    os_unfair_lock_unlock(&_renderLock);
 
     BOOL ok = [self setupAudioUnitWithSampleRate:desiredOutRate exclusive:exclusive deviceID:deviceID error:error];
     if (!ok && std::fabs(desiredOutRate - targetSR) > 1.0) {
@@ -516,10 +685,41 @@ static OSStatus FurinaRenderCallback(
     }
 }
 
+- (void)setPlaybackRate:(float)playbackRate {
+    float clamped = std::clamp(playbackRate, 0.5f, 2.0f);
+    _playbackRate = clamped;
+    _playbackRateAtom.store(clamped, std::memory_order_release);
+    if (_timePitchUnit) {
+        AudioUnitSetParameter(_timePitchUnit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, clamped, 0);
+    }
+}
+
+- (void)setPitchSemitones:(float)pitchSemitones {
+    float clamped = std::clamp(pitchSemitones, -12.0f, 12.0f);
+    _pitchSemitones = clamped;
+    _pitchSemitonesAtom.store(clamped, std::memory_order_release);
+    if (_timePitchUnit) {
+        AudioUnitSetParameter(_timePitchUnit, kNewTimePitchParam_Pitch, kAudioUnitScope_Global, 0, clamped * 100.0f, 0);
+    }
+}
+
+- (void)setCrossfadeEnabled:(BOOL)crossfadeEnabled {
+    _crossfadeEnabled = crossfadeEnabled;
+    _crossfadeEnabledAtom.store(crossfadeEnabled == YES, std::memory_order_release);
+}
+
+- (void)setFadeDurationSeconds:(float)fadeDurationSeconds {
+    float clamped = std::clamp(fadeDurationSeconds, 0.15f, 4.0f);
+    _fadeDurationSeconds = clamped;
+    _fadeDurationAtom.store(clamped, std::memory_order_release);
+}
+
 - (BOOL)play {
     if (!_outputUnit || _totalFrames.load(std::memory_order_acquire) == 0) {
         return NO;
     }
+    _fadeTargetAtom.store(1.0f, std::memory_order_release);
+    _fadeGain = _crossfadeEnabledAtom.load(std::memory_order_acquire) ? 0.0f : 1.0f;
     _playing.store(true, std::memory_order_release);
     OSStatus status = AudioOutputUnitStart(_outputUnit);
     if (status != noErr) {
@@ -536,12 +736,32 @@ static OSStatus FurinaRenderCallback(
     }
 }
 
+- (void)pauseWithFadeOutCompletion:(void (^)(void))completion {
+    if (!_playing.load(std::memory_order_acquire) || !_crossfadeEnabledAtom.load(std::memory_order_acquire)) {
+        [self pause];
+        if (completion) completion();
+        return;
+    }
+    _fadeTargetAtom.store(0.0f, std::memory_order_release);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.38 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self pause];
+        self->_fadeTargetAtom.store(1.0f, std::memory_order_release);
+        self->_fadeGain = 1.0f;
+        if (completion) completion();
+    });
+}
+
 - (void)stop {
     _playing.store(false, std::memory_order_release);
     if (_outputUnit) {
         AudioOutputUnitStop(_outputUnit);
     }
     _playheadFrame.store(0, std::memory_order_release);
+    _fadeTargetAtom.store(1.0f, std::memory_order_release);
+    _fadeGain = 1.0f;
+    if (_timePitchUnit) {
+        AudioUnitReset(_timePitchUnit, kAudioUnitScope_Global, 0);
+    }
 }
 
 - (void)seekToSeconds:(double)seconds {
@@ -551,6 +771,7 @@ static OSStatus FurinaRenderCallback(
     _endedNotified.store(false, std::memory_order_release);
     _srcOutStagingFrames = 0;
     if (_srcResampler) furina_src_reset(_srcResampler);
+    if (_timePitchUnit) AudioUnitReset(_timePitchUnit, kAudioUnitScope_Global, 0);
 }
 
 - (void)setKeepAwake:(BOOL)enable {
@@ -571,12 +792,7 @@ static OSStatus FurinaRenderCallback(
     }
 }
 
-- (void)renderFrames:(UInt32)frameCount intoBuffer:(float *)outBuffer {
-    if (!_playing.load(std::memory_order_acquire)) {
-        std::memset(outBuffer, 0, frameCount * 2 * sizeof(float));
-        return;
-    }
-
+- (BOOL)pullSourceFrames:(UInt32)frameCount intoInterleaved:(float *)outBuffer {
     const int64_t total = _totalFrames.load(std::memory_order_acquire);
     int64_t pos = _playheadFrame.load(std::memory_order_acquire);
     bool reachedEnd = false;
@@ -634,9 +850,107 @@ static OSStatus FurinaRenderCallback(
         }
         if (pos >= total && total > 0) reachedEnd = true;
     }
+    return reachedEnd ? YES : NO;
+}
+
+- (void)provideTimePitchInput:(UInt32)frameCount bufferList:(AudioBufferList *)ioData {
+    if (!_bridgeAlive.load(std::memory_order_acquire) || !ioData || ioData->mNumberBuffers == 0) {
+        return;
+    }
+    const UInt32 safeFrames = std::min<UInt32>(frameCount, (UInt32)(_tpInScratch.size() / 2));
+    [self pullSourceFrames:safeFrames intoInterleaved:_tpInScratch.data()];
+    float *outL = (float *)ioData->mBuffers[0].mData;
+    float *outR = (ioData->mNumberBuffers > 1) ? (float *)ioData->mBuffers[1].mData : nullptr;
+    for (UInt32 i = 0; i < safeFrames; ++i) {
+        if (outL) outL[i] = _tpInScratch[i * 2];
+        if (outR) outR[i] = _tpInScratch[i * 2 + 1];
+    }
+    for (UInt32 i = safeFrames; i < frameCount; ++i) {
+        if (outL) outL[i] = 0.0f;
+        if (outR) outR[i] = 0.0f;
+    }
+}
+
+- (void)renderFrames:(UInt32)frameCount intoBuffer:(float *)outBuffer {
+    if (!outBuffer || frameCount == 0) return;
+    if (!_bridgeAlive.load(std::memory_order_acquire) || !_playing.load(std::memory_order_acquire)) {
+        std::memset(outBuffer, 0, frameCount * 2 * sizeof(float));
+        return;
+    }
+    if (!os_unfair_lock_trylock(&_renderLock)) {
+        std::memset(outBuffer, 0, frameCount * 2 * sizeof(float));
+        return;
+    }
+
+    if (_pcmBuffer.empty() || !_playing.load(std::memory_order_acquire)) {
+        os_unfair_lock_unlock(&_renderLock);
+        std::memset(outBuffer, 0, frameCount * 2 * sizeof(float));
+        return;
+    }
+
+    const int64_t total = _totalFrames.load(std::memory_order_acquire);
+    const float reqRate = _playbackRateAtom.load(std::memory_order_acquire);
+    const float reqPitch = _pitchSemitonesAtom.load(std::memory_order_acquire);
+    const bool useTimePitch = (_timePitchUnit != nullptr) && (std::fabs(reqRate - 1.0f) > 0.005f || std::fabs(reqPitch) > 0.05f) && frameCount <= _tpOutL.size();
+
+    bool reachedEnd = false;
+    if (useTimePitch) {
+        AudioUnitRenderActionFlags tpFlags = 0;
+        AudioTimeStamp ts = {};
+        ts.mFlags = kAudioTimeStampSampleTimeValid;
+        ts.mSampleTime = _tpSamplePos;
+        _tpSamplePos += (double)frameCount;
+
+        AudioBufferList abl = {};
+        abl.mNumberBuffers = 2;
+        abl.mBuffers[0].mNumberChannels = 1;
+        abl.mBuffers[0].mDataByteSize = frameCount * sizeof(float);
+        abl.mBuffers[0].mData = _tpOutL.data();
+        abl.mBuffers[1].mNumberChannels = 1;
+        abl.mBuffers[1].mDataByteSize = frameCount * sizeof(float);
+        abl.mBuffers[1].mData = _tpOutR.data();
+
+        OSStatus tpStatus = AudioUnitRender(_timePitchUnit, &tpFlags, &ts, 0, frameCount, &abl);
+        if (tpStatus == noErr) {
+            for (UInt32 i = 0; i < frameCount; ++i) {
+                outBuffer[i * 2] = _tpOutL[i];
+                outBuffer[i * 2 + 1] = _tpOutR[i];
+            }
+            if (_playheadFrame.load(std::memory_order_acquire) >= total && total > 0) {
+                reachedEnd = true;
+            }
+        } else {
+            UInt32 done = 0;
+            while (done < frameCount) {
+                UInt32 chunk = std::min<UInt32>(frameCount - done, 16384u);
+                if ([self pullSourceFrames:chunk intoInterleaved:outBuffer + done * 2] == YES) reachedEnd = true;
+                done += chunk;
+            }
+        }
+    } else {
+        UInt32 done = 0;
+        while (done < frameCount) {
+            UInt32 chunk = std::min<UInt32>(frameCount - done, 16384u);
+            if ([self pullSourceFrames:chunk intoInterleaved:outBuffer + done * 2] == YES) reachedEnd = true;
+            done += chunk;
+        }
+    }
 
     const float vol = _volumeAtom.load(std::memory_order_acquire);
-    if (vol != 1.0f) {
+    const float fadeTarget = _fadeTargetAtom.load(std::memory_order_acquire);
+    const bool fadeActive = _crossfadeEnabledAtom.load(std::memory_order_acquire) || (std::fabs(_fadeGain - fadeTarget) > 1e-4f);
+    if (fadeActive) {
+        const double sr = (_timePitchRate > 0 ? _timePitchRate : (_sampleRate > 0 ? _sampleRate : 48000.0));
+        const float fadeDur = std::max(0.15f, fadeTarget < 0.5f ? 0.35f : _fadeDurationAtom.load(std::memory_order_acquire));
+        const float step = 1.0f / (float)(sr * fadeDur);
+        for (UInt32 i = 0; i < frameCount; ++i) {
+            if (_fadeGain < fadeTarget) _fadeGain = std::min(fadeTarget, _fadeGain + step);
+            else if (_fadeGain > fadeTarget) _fadeGain = std::max(fadeTarget, _fadeGain - step);
+            const float g = vol * _fadeGain;
+            outBuffer[i * 2] *= g;
+            outBuffer[i * 2 + 1] *= g;
+        }
+    } else if (vol != 1.0f) {
         for (UInt32 i = 0; i < frameCount * 2; ++i) {
             outBuffer[i] *= vol;
         }
@@ -646,12 +960,20 @@ static OSStatus FurinaRenderCallback(
         furina_dsp_process_interleaved(_dsp, outBuffer, (int32_t)frameCount);
     }
 
-    if (reachedEnd && total > 0 && !_endedNotified.exchange(true, std::memory_order_acq_rel)) {
+    BOOL shouldNotifyEnd = (reachedEnd && total > 0 && !_endedNotified.exchange(true, std::memory_order_acq_rel));
+    if (shouldNotifyEnd) {
         _playing.store(false, std::memory_order_release);
-        void (^cb)(void) = self.onPlaybackEnded;
-        if (cb) {
-            dispatch_async(dispatch_get_main_queue(), cb);
-        }
+    }
+    os_unfair_lock_unlock(&_renderLock);
+
+    if (shouldNotifyEnd) {
+        __weak FurinaAudioEngineBridge *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong FurinaAudioEngineBridge *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            void (^cb)(void) = strongSelf.onPlaybackEnded;
+            if (cb) cb();
+        });
     }
 }
 
@@ -716,7 +1038,7 @@ static OSStatus FurinaRenderCallback(
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         cache = [[NSCache alloc] init];
-        cache.countLimit = 24;
+        cache.countLimit = 4;
     });
     return cache;
 }
@@ -729,8 +1051,17 @@ static OSStatus FurinaRenderCallback(
 
     std::vector<float> pcm;
     double srcSr = 48000.0;
-    if (!DecodeStereoPcmFromURL(url, pcm, srcSr, nullptr)) return nil;
+    if (!DecodeStereoPcmFromURL(url, pcm, srcSr, nullptr, nullptr)) return nil;
 
+    FurinaAuditionEnvelope *env = ComputeAuditionEnvelopeFromPcm(pcm, srcSr, bucketCount);
+    if (env) {
+        [[FurinaAudioEngineBridge auditionEnvelopeCache] setObject:env forKey:cacheKey];
+    }
+    return env;
+}
+
+static FurinaAuditionEnvelope *ComputeAuditionEnvelopeFromPcm(const std::vector<float> &pcm, double srcSr, NSInteger bucketCount) {
+    if (bucketCount <= 0) return nil;
     const int64_t totalFrames = (int64_t)(pcm.size() / 2);
     if (totalFrames <= 0) return nil;
     const int32_t sampleRate = std::max(8000, (int32_t)std::llround(srcSr));
@@ -923,8 +1254,6 @@ static OSStatus FurinaRenderCallback(
     env.sampleRate = sampleRate;
     env.specLeftBase64 = [specLData base64EncodedStringWithOptions:0];
     env.specRightBase64 = [specRData base64EncodedStringWithOptions:0];
-
-    [[FurinaAudioEngineBridge auditionEnvelopeCache] setObject:env forKey:cacheKey];
     return env;
 }
 
@@ -937,43 +1266,9 @@ static OSStatus FurinaRenderCallback(
                normalize:(BOOL)normalize
                 applyDsp:(BOOL)applyDsp
                    error:(NSError **)error {
-    ExtAudioFileRef inFile = nullptr;
-    OSStatus status = ExtAudioFileOpenURL((__bridge CFURLRef)sourceURL, &inFile);
-    if (status != noErr || !inFile) {
-        if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
-        return NO;
-    }
-
-    AudioStreamBasicDescription fileFmt = {};
-    UInt32 propSize = sizeof(fileFmt);
-    ExtAudioFileGetProperty(inFile, kExtAudioFileProperty_FileDataFormat, &propSize, &fileFmt);
-    double sr = fileFmt.mSampleRate > 0 ? fileFmt.mSampleRate : 48000.0;
-
-    AudioStreamBasicDescription clientFmt = {};
-    clientFmt.mSampleRate = sr;
-    clientFmt.mFormatID = kAudioFormatLinearPCM;
-    clientFmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-    clientFmt.mBytesPerPacket = sizeof(float) * 2;
-    clientFmt.mFramesPerPacket = 1;
-    clientFmt.mBytesPerFrame = sizeof(float) * 2;
-    clientFmt.mChannelsPerFrame = 2;
-    clientFmt.mBitsPerChannel = 32;
-    ExtAudioFileSetProperty(inFile, kExtAudioFileProperty_ClientDataFormat, sizeof(clientFmt), &clientFmt);
-
     std::vector<float> pcm;
-    constexpr UInt32 chunk = 16384;
-    std::vector<float> scratch(chunk * 2);
-    while (true) {
-        AudioBufferList abl = {};
-        abl.mNumberBuffers = 1;
-        abl.mBuffers[0].mNumberChannels = 2;
-        abl.mBuffers[0].mDataByteSize = chunk * sizeof(float) * 2;
-        abl.mBuffers[0].mData = scratch.data();
-        UInt32 readFrames = chunk;
-        if (ExtAudioFileRead(inFile, &readFrames, &abl) != noErr || readFrames == 0) break;
-        pcm.insert(pcm.end(), scratch.begin(), scratch.begin() + readFrames * 2);
-    }
-    ExtAudioFileDispose(inFile);
+    double sr = 48000.0;
+    if (!DecodeStereoPcmFromURL(sourceURL, pcm, sr, nullptr, error)) return NO;
 
     const int64_t totalFrames = (int64_t)(pcm.size() / 2);
     if (totalFrames <= 0) return NO;
@@ -1011,6 +1306,23 @@ static OSStatus FurinaRenderCallback(
         }
     }
 
+    return WriteStereoWavToURL(destURL, outPcm, sr, error);
+}
+
+static BOOL WriteStereoWavToURL(NSURL *destURL, const std::vector<float> &pcm, double sr, NSError **error) {
+    const int64_t outFrames = (int64_t)(pcm.size() / 2);
+    if (!destURL || outFrames <= 0) return NO;
+
+    AudioStreamBasicDescription clientFmt = {};
+    clientFmt.mSampleRate = sr;
+    clientFmt.mFormatID = kAudioFormatLinearPCM;
+    clientFmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    clientFmt.mBytesPerPacket = sizeof(float) * 2;
+    clientFmt.mFramesPerPacket = 1;
+    clientFmt.mBytesPerFrame = sizeof(float) * 2;
+    clientFmt.mChannelsPerFrame = 2;
+    clientFmt.mBitsPerChannel = 32;
+
     AudioStreamBasicDescription outFileFmt = {};
     outFileFmt.mSampleRate = sr;
     outFileFmt.mFormatID = kAudioFormatLinearPCM;
@@ -1022,7 +1334,7 @@ static OSStatus FurinaRenderCallback(
     outFileFmt.mBitsPerChannel = 16;
 
     ExtAudioFileRef outFile = nullptr;
-    status = ExtAudioFileCreateWithURL((__bridge CFURLRef)destURL, kAudioFileWAVEType, &outFileFmt, nullptr, kAudioFileFlags_EraseFile, &outFile);
+    OSStatus status = ExtAudioFileCreateWithURL((__bridge CFURLRef)destURL, kAudioFileWAVEType, &outFileFmt, nullptr, kAudioFileFlags_EraseFile, &outFile);
     if (status != noErr || !outFile) {
         if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
         return NO;
@@ -1036,7 +1348,7 @@ static OSStatus FurinaRenderCallback(
         abl.mNumberBuffers = 1;
         abl.mBuffers[0].mNumberChannels = 2;
         abl.mBuffers[0].mDataByteSize = batch * sizeof(float) * 2;
-        abl.mBuffers[0].mData = outPcm.data() + written * 2;
+        abl.mBuffers[0].mData = (void *)(pcm.data() + written * 2);
         status = ExtAudioFileWrite(outFile, batch, &abl);
         if (status != noErr) break;
         written += batch;
@@ -1045,7 +1357,7 @@ static OSStatus FurinaRenderCallback(
     return status == noErr;
 }
 
-static BOOL DecodeStereoPcmFromURL(NSURL *url, std::vector<float> &outPcm, double &outSampleRate, NSError **error) {
+static BOOL DecodeStereoPcmFromURL(NSURL *url, std::vector<float> &outPcm, double &outSampleRate, int32_t *outChannels, NSError **error) {
     ExtAudioFileRef inFile = nullptr;
     OSStatus status = ExtAudioFileOpenURL((__bridge CFURLRef)url, &inFile);
     if (status != noErr || !inFile) {
@@ -1057,6 +1369,9 @@ static BOOL DecodeStereoPcmFromURL(NSURL *url, std::vector<float> &outPcm, doubl
     ExtAudioFileGetProperty(inFile, kExtAudioFileProperty_FileDataFormat, &propSize, &fileFmt);
     double sr = fileFmt.mSampleRate > 0 ? fileFmt.mSampleRate : 44100.0;
     outSampleRate = sr;
+    if (outChannels) {
+        *outChannels = fileFmt.mChannelsPerFrame > 0 ? (int32_t)fileFmt.mChannelsPerFrame : 2;
+    }
 
     AudioStreamBasicDescription clientFmt = {};
     clientFmt.mSampleRate = sr;
@@ -1089,7 +1404,7 @@ static BOOL DecodeStereoPcmFromURL(NSURL *url, std::vector<float> &outPcm, doubl
 - (BOOL)loadRoomIRFromURL:(NSURL *)url tapCountOut:(int32_t *)tapCountOut error:(NSError **)error {
     std::vector<float> pcm;
     double irSr = 48000.0;
-    if (!DecodeStereoPcmFromURL(url, pcm, irSr, error)) return NO;
+    if (!DecodeStereoPcmFromURL(url, pcm, irSr, nullptr, error)) return NO;
 
     const int32_t frames = (int32_t)std::min<size_t>(pcm.size() / 2, 16384);
     std::vector<float> left((size_t)frames), right((size_t)frames);
@@ -1112,7 +1427,7 @@ static BOOL DecodeStereoPcmFromURL(NSURL *url, std::vector<float> &outPcm, doubl
                    error:(NSError **)error {
     std::vector<float> pcm;
     double srcSr = 44100.0;
-    if (!DecodeStereoPcmFromURL(sourceURL, pcm, srcSr, error)) return NO;
+    if (!DecodeStereoPcmFromURL(sourceURL, pcm, srcSr, nullptr, error)) return NO;
 
     const int32_t inputFrames = (int32_t)(pcm.size() / 2);
     const int32_t osr = (config && (config->sdmTargetDsdRate == 64 || config->sdmTargetDsdRate == 128 || config->sdmTargetDsdRate == 256 || config->sdmTargetDsdRate == 512))
@@ -1196,7 +1511,7 @@ static BOOL DecodeStereoPcmFromURL(NSURL *url, std::vector<float> &outPcm, doubl
                       error:(NSError **)error {
     std::vector<float> pcm;
     double srcSr = 44100.0;
-    if (!DecodeStereoPcmFromURL(sourceURL, pcm, srcSr, error)) return NO;
+    if (!DecodeStereoPcmFromURL(sourceURL, pcm, srcSr, nullptr, error)) return NO;
 
     const int32_t inputFrames = (int32_t)(pcm.size() / 2);
     const int32_t osr = (config && (config->sdmTargetDsdRate == 64 || config->sdmTargetDsdRate == 128))
@@ -1266,6 +1581,741 @@ static BOOL DecodeStereoPcmFromURL(NSURL *url, std::vector<float> &outPcm, doubl
     return YES;
 }
 
+// MARK: - MTAudioProcessingTap DSP Bridge for fallback AVPlayer streams
+
+typedef struct FurinaTapContext {
+    CFTypeRef holderRef;
+    int32_t preparedSampleRate;
+    AudioStreamBasicDescription asbd;
+    std::vector<float> *interleavedScratch;
+} FurinaTapContext;
+
+static void FurinaTapInit(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
+    auto *ctx = new FurinaTapContext();
+    FurinaTapHolder *holder = [[FurinaTapHolder alloc] init];
+    holder.bridge = (__bridge FurinaAudioEngineBridge *)clientInfo;
+    ctx->holderRef = CFBridgingRetain(holder);
+    ctx->preparedSampleRate = 0;
+    memset(&ctx->asbd, 0, sizeof(ctx->asbd));
+    ctx->interleavedScratch = new std::vector<float>(8192 * 2, 0.0f);
+    *tapStorageOut = ctx;
+}
+
+static void FurinaTapFinalize(MTAudioProcessingTapRef tap) {
+    auto *ctx = (FurinaTapContext *)MTAudioProcessingTapGetStorage(tap);
+    if (ctx) {
+        if (ctx->holderRef) {
+            CFBridgingRelease(ctx->holderRef);
+            ctx->holderRef = nullptr;
+        }
+        delete ctx->interleavedScratch;
+        delete ctx;
+    }
+}
+
+static void FurinaTapPrepare(MTAudioProcessingTapRef tap, CMItemCount maxFrames, const AudioStreamBasicDescription *processingFormat) {
+    auto *ctx = (FurinaTapContext *)MTAudioProcessingTapGetStorage(tap);
+    if (!ctx || !processingFormat) return;
+    ctx->asbd = *processingFormat;
+
+    FurinaTapHolder *holder = ctx->holderRef ? (__bridge FurinaTapHolder *)ctx->holderRef : nil;
+    FurinaAudioEngineBridge *bridge = holder ? holder.bridge : nil;
+    if (!bridge || !bridge->_bridgeAlive.load(std::memory_order_acquire)) return;
+
+    const int32_t newSr = (processingFormat->mSampleRate > 0)
+        ? (int32_t)std::llround(processingFormat->mSampleRate)
+        : 0;
+    if (newSr > 0 && newSr != ctx->preparedSampleRate) {
+        if (os_unfair_lock_trylock(&bridge->_renderLock)) {
+            if (bridge->_bridgeAlive.load(std::memory_order_acquire) && bridge->_dsp) {
+                furina_dsp_set_sample_rate(bridge->_dsp, newSr);
+                ctx->preparedSampleRate = newSr;
+            }
+            os_unfair_lock_unlock(&bridge->_renderLock);
+        }
+    }
+
+    size_t needed = (size_t)std::max<CMItemCount>(maxFrames, 1024) * 2;
+    if (ctx->interleavedScratch->size() < needed) {
+        ctx->interleavedScratch->assign(needed, 0.0f);
+    }
+}
+
+static void FurinaTapUnprepare(MTAudioProcessingTapRef tap) {
+    (void)tap;
+}
+
+static void FurinaTapProcess(MTAudioProcessingTapRef tap,
+                             CMItemCount numberFrames,
+                             MTAudioProcessingTapFlags flags,
+                             AudioBufferList *bufferListInOut,
+                             CMItemCount *numberFramesOut,
+                             MTAudioProcessingTapFlags *flagsOut) {
+    (void)flags;
+    OSStatus status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nullptr, numberFramesOut);
+    if (status != noErr || !bufferListInOut) return;
+
+    auto *ctx = (FurinaTapContext *)MTAudioProcessingTapGetStorage(tap);
+    if (!ctx || numberFrames <= 0) return;
+
+    const int32_t frames = (int32_t)*numberFramesOut;
+    if (frames <= 0) return;
+
+    const bool isFloat = (ctx->asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    const bool isNonInterleaved = (ctx->asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    if (!isFloat) return;
+
+    FurinaTapHolder *holder = ctx->holderRef ? (__bridge FurinaTapHolder *)ctx->holderRef : nil;
+    FurinaAudioEngineBridge *bridge = holder ? holder.bridge : nil;
+    if (!bridge || !bridge->_bridgeAlive.load(std::memory_order_acquire)) return;
+
+    if (!os_unfair_lock_trylock(&bridge->_renderLock)) return;
+    if (!bridge->_bridgeAlive.load(std::memory_order_acquire) || !bridge->_dsp) {
+        os_unfair_lock_unlock(&bridge->_renderLock);
+        return;
+    }
+
+    FurinaDspEngine *dsp = bridge->_dsp;
+    const int32_t tapSr = (ctx->asbd.mSampleRate > 0) ? (int32_t)std::llround(ctx->asbd.mSampleRate) : 0;
+    if (tapSr > 0 && tapSr != ctx->preparedSampleRate) {
+        furina_dsp_set_sample_rate(dsp, tapSr);
+        ctx->preparedSampleRate = tapSr;
+    }
+
+    const size_t needed = (size_t)frames * 2;
+    if (ctx->interleavedScratch->size() < needed) {
+        ctx->interleavedScratch->resize(needed, 0.0f);
+    }
+    float *scratch = ctx->interleavedScratch->data();
+
+    if (isNonInterleaved && bufferListInOut->mNumberBuffers >= 1) {
+        const float *inL = (const float *)bufferListInOut->mBuffers[0].mData;
+        const float *inR = (bufferListInOut->mNumberBuffers > 1 && bufferListInOut->mBuffers[1].mData)
+            ? (const float *)bufferListInOut->mBuffers[1].mData
+            : inL;
+        if (!inL) {
+            os_unfair_lock_unlock(&bridge->_renderLock);
+            return;
+        }
+        for (int32_t i = 0; i < frames; ++i) {
+            scratch[i * 2] = inL[i];
+            scratch[i * 2 + 1] = inR[i];
+        }
+        furina_dsp_process_interleaved(dsp, scratch, frames);
+        float *outL = (float *)bufferListInOut->mBuffers[0].mData;
+        float *outR = (bufferListInOut->mNumberBuffers > 1) ? (float *)bufferListInOut->mBuffers[1].mData : nullptr;
+        for (int32_t i = 0; i < frames; ++i) {
+            if (outL) outL[i] = scratch[i * 2];
+            if (outR) outR[i] = scratch[i * 2 + 1];
+        }
+    } else if (!isNonInterleaved && bufferListInOut->mNumberBuffers >= 1 && bufferListInOut->mBuffers[0].mData) {
+        float *buf = (float *)bufferListInOut->mBuffers[0].mData;
+        UInt32 ch = std::max<UInt32>(1, bufferListInOut->mBuffers[0].mNumberChannels);
+        if (ch == 2) {
+            furina_dsp_process_interleaved(dsp, buf, frames);
+        } else if (ch == 1) {
+            for (int32_t i = 0; i < frames; ++i) {
+                scratch[i * 2] = buf[i];
+                scratch[i * 2 + 1] = buf[i];
+            }
+            furina_dsp_process_interleaved(dsp, scratch, frames);
+            for (int32_t i = 0; i < frames; ++i) {
+                buf[i] = 0.5f * (scratch[i * 2] + scratch[i * 2 + 1]);
+            }
+        }
+    }
+
+    os_unfair_lock_unlock(&bridge->_renderLock);
+}
+
+- (nullable AVAudioMix *)createDspAudioMixForAsset:(AVAsset *)asset {
+    if (!_dsp || !asset) return nil;
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+    AVAssetTrack *audioTrack = tracks.firstObject;
+    if (!audioTrack) return nil;
+
+    MTAudioProcessingTapCallbacks callbacks = {
+        kMTAudioProcessingTapCallbacksVersion_0,
+        (__bridge void *)self,
+        FurinaTapInit,
+        FurinaTapFinalize,
+        FurinaTapPrepare,
+        FurinaTapUnprepare,
+        FurinaTapProcess
+    };
+    MTAudioProcessingTapRef tap = nullptr;
+    OSStatus status = MTAudioProcessingTapCreate(
+        kCFAllocatorDefault,
+        &callbacks,
+        kMTAudioProcessingTapCreationFlag_PostEffects,
+        &tap
+    );
+    if (status != noErr || !tap) return nil;
+
+    AVMutableAudioMixInputParameters *params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:audioTrack];
+    params.audioTapProcessor = tap;
+    CFRelease(tap);
+
+    AVMutableAudioMix *mix = [AVMutableAudioMix audioMix];
+    mix.inputParameters = @[params];
+    return mix;
+}
+
+// MARK: - Independent Audio Editor (PCM Buffer, Undo/Redo, Live AVAudioEngine Preview, Insight Pro)
+
+static float EvalFadeCurveGain(float t, int32_t curveType) {
+    const float x = std::clamp(t, 0.0f, 1.0f);
+    switch (curveType) {
+        case 1: // Exponential
+            return (std::exp(3.0f * x) - 1.0f) / (std::exp(3.0f) - 1.0f);
+        case 2: // S-Curve
+            return 0.5f * (1.0f - std::cos((float)M_PI * x));
+        case 0:
+        default: // Linear
+            return x;
+    }
+}
+
+- (BOOL)editorHasAudio {
+    return _editorTotalFrames.load(std::memory_order_acquire) > 0;
+}
+
+- (double)editorDurationSeconds {
+    const int64_t total = _editorTotalFrames.load(std::memory_order_acquire);
+    return (_editorSampleRate > 0.0 && total > 0) ? (double)total / _editorSampleRate : 0.0;
+}
+
+- (double)editorSampleRate {
+    return _editorSampleRate;
+}
+
+- (int32_t)editorChannels {
+    return _editorChannels;
+}
+
+- (double)editorCurrentTimeSeconds {
+    const int64_t cur = _editorPlayheadFrame.load(std::memory_order_acquire);
+    return (_editorSampleRate > 0.0 && cur > 0) ? (double)cur / _editorSampleRate : 0.0;
+}
+
+- (BOOL)editorIsPlaying {
+    return _editorPlaying.load(std::memory_order_acquire);
+}
+
+- (BOOL)editorCanUndo {
+    os_unfair_lock_lock(&_editorRenderLock);
+    BOOL can = !_editorUndoStack.empty();
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return can;
+}
+
+- (BOOL)editorCanRedo {
+    os_unfair_lock_lock(&_editorRenderLock);
+    BOOL can = !_editorRedoStack.empty();
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return can;
+}
+
+- (void)pushEditorUndoStateLocked {
+    _editorUndoStack.push_back(_editorPcmBuffer);
+    if (_editorUndoStack.size() > 12) {
+        _editorUndoStack.erase(_editorUndoStack.begin());
+    }
+    _editorRedoStack.clear();
+}
+
+- (BOOL)loadEditorAudioAtURL:(NSURL *)url error:(NSError **)error {
+    if (!url) return NO;
+    [self editorStopPreview];
+
+    std::vector<float> pcm;
+    double sr = 48000.0;
+    int32_t ch = 2;
+    if (!DecodeStereoPcmFromURL(url, pcm, sr, &ch, error)) {
+        return NO;
+    }
+
+    os_unfair_lock_lock(&_editorRenderLock);
+    _editorPcmBuffer = std::move(pcm);
+    _editorUndoStack.clear();
+    _editorRedoStack.clear();
+    _editorSampleRate = sr > 0.0 ? sr : 48000.0;
+    _editorChannels = std::max<int32_t>(1, ch);
+    _editorTotalFrames.store((int64_t)(_editorPcmBuffer.size() / 2), std::memory_order_release);
+    _editorPlayheadFrame.store(0, std::memory_order_release);
+    if (_editorDsp) {
+        furina_dsp_set_sample_rate(_editorDsp, (int32_t)std::llround(_editorSampleRate));
+        furina_dsp_reset(_editorDsp);
+    }
+    _editorInsightDirty.store(true, std::memory_order_release);
+    os_unfair_lock_unlock(&_editorRenderLock);
+
+    return YES;
+}
+
+- (BOOL)editorTrimToStartSeconds:(double)startSec endSeconds:(double)endSec {
+    [self editorPausePreview];
+    os_unfair_lock_lock(&_editorRenderLock);
+    const int64_t totalFrames = (int64_t)(_editorPcmBuffer.size() / 2);
+    if (totalFrames <= 0 || _editorSampleRate <= 0.0) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    const int64_t sFrame = std::clamp((int64_t)std::llround(startSec * _editorSampleRate), (int64_t)0, totalFrames - 1);
+    const int64_t eFrame = std::clamp((int64_t)std::llround(endSec * _editorSampleRate), sFrame + 1, totalFrames);
+    if (eFrame <= sFrame) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    [self pushEditorUndoStateLocked];
+    std::vector<float> trimmed(_editorPcmBuffer.begin() + sFrame * 2, _editorPcmBuffer.begin() + eFrame * 2);
+    _editorPcmBuffer = std::move(trimmed);
+    _editorTotalFrames.store((int64_t)(_editorPcmBuffer.size() / 2), std::memory_order_release);
+    _editorPlayheadFrame.store(0, std::memory_order_release);
+    _editorInsightDirty.store(true, std::memory_order_release);
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return YES;
+}
+
+- (BOOL)editorDeleteStartSeconds:(double)startSec endSeconds:(double)endSec {
+    [self editorPausePreview];
+    os_unfair_lock_lock(&_editorRenderLock);
+    const int64_t totalFrames = (int64_t)(_editorPcmBuffer.size() / 2);
+    if (totalFrames <= 1 || _editorSampleRate <= 0.0) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    const int64_t sFrame = std::clamp((int64_t)std::llround(startSec * _editorSampleRate), (int64_t)0, totalFrames - 1);
+    const int64_t eFrame = std::clamp((int64_t)std::llround(endSec * _editorSampleRate), sFrame + 1, totalFrames);
+    if (eFrame <= sFrame || (eFrame - sFrame) >= totalFrames) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    [self pushEditorUndoStateLocked];
+    _editorPcmBuffer.erase(_editorPcmBuffer.begin() + sFrame * 2, _editorPcmBuffer.begin() + eFrame * 2);
+    const int64_t newTotal = (int64_t)(_editorPcmBuffer.size() / 2);
+    _editorTotalFrames.store(newTotal, std::memory_order_release);
+    const int64_t curPos = _editorPlayheadFrame.load(std::memory_order_acquire);
+    _editorPlayheadFrame.store(std::clamp<int64_t>(curPos, 0, newTotal), std::memory_order_release);
+    _editorInsightDirty.store(true, std::memory_order_release);
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return YES;
+}
+
+- (BOOL)editorApplyFadeInSeconds:(double)fadeInSec fadeOutSeconds:(double)fadeOutSec curveType:(int32_t)curveType {
+    if (fadeInSec <= 0.0 && fadeOutSec <= 0.0) return NO;
+    [self editorPausePreview];
+    os_unfair_lock_lock(&_editorRenderLock);
+    const int64_t totalFrames = (int64_t)(_editorPcmBuffer.size() / 2);
+    if (totalFrames <= 0 || _editorSampleRate <= 0.0) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    [self pushEditorUndoStateLocked];
+    const int64_t fadeInFrames = std::min(totalFrames, (int64_t)std::llround(std::max(0.0, fadeInSec * _editorSampleRate)));
+    for (int64_t i = 0; i < fadeInFrames; ++i) {
+        const float g = EvalFadeCurveGain((float)i / (float)std::max<int64_t>(1, fadeInFrames), curveType);
+        _editorPcmBuffer[(size_t)(i * 2)] *= g;
+        _editorPcmBuffer[(size_t)(i * 2 + 1)] *= g;
+    }
+    const int64_t fadeOutFrames = std::min(totalFrames, (int64_t)std::llround(std::max(0.0, fadeOutSec * _editorSampleRate)));
+    for (int64_t i = 0; i < fadeOutFrames; ++i) {
+        const float g = EvalFadeCurveGain((float)i / (float)std::max<int64_t>(1, fadeOutFrames), curveType);
+        const int64_t idx = totalFrames - 1 - i;
+        _editorPcmBuffer[(size_t)(idx * 2)] *= g;
+        _editorPcmBuffer[(size_t)(idx * 2 + 1)] *= g;
+    }
+    _editorInsightDirty.store(true, std::memory_order_release);
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return YES;
+}
+
+- (BOOL)editorNormalizeToDbfs:(float)targetDbfs {
+    [self editorPausePreview];
+    os_unfair_lock_lock(&_editorRenderLock);
+    if (_editorPcmBuffer.empty()) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    float maxPeak = 0.0f;
+    for (float v : _editorPcmBuffer) {
+        maxPeak = std::max(maxPeak, std::fabs(v));
+    }
+    if (maxPeak <= 1e-7f) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    [self pushEditorUndoStateLocked];
+    const float targetLin = std::pow(10.0f, std::clamp(targetDbfs, -48.0f, 0.0f) / 20.0f);
+    const float scale = targetLin / maxPeak;
+    for (float &v : _editorPcmBuffer) {
+        v *= scale;
+    }
+    _editorInsightDirty.store(true, std::memory_order_release);
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return YES;
+}
+
+- (BOOL)editorApplyDspConfig:(const FurinaDspConfig *)config speedRatio:(float)speedRatio pitchSemitones:(float)pitchSemitones {
+    [self editorPausePreview];
+    os_unfair_lock_lock(&_editorRenderLock);
+    const int64_t inFrames = (int64_t)(_editorPcmBuffer.size() / 2);
+    if (inFrames <= 0) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    [self pushEditorUndoStateLocked];
+
+    const int32_t sr = std::max(8000, (int32_t)std::llround(_editorSampleRate));
+    if (config != nullptr) {
+        FurinaDspEngine *offlineDsp = furina_dsp_create(sr);
+        if (offlineDsp) {
+            FurinaDspConfig localCfg = *config;
+            localCfg.sampleRate = sr;
+            furina_dsp_update_config(offlineDsp, &localCfg);
+            constexpr int32_t kChunk = 4096;
+            for (int64_t offset = 0; offset < inFrames; offset += kChunk) {
+                const int32_t count = (int32_t)std::min<int64_t>(kChunk, inFrames - offset);
+                furina_dsp_process_buffer(offlineDsp, _editorPcmBuffer.data() + offset * 2, count);
+            }
+            furina_dsp_destroy(offlineDsp);
+        }
+    }
+
+    if (std::fabs(speedRatio - 1.0f) > 1e-3f || std::fabs(pitchSemitones) > 1e-2f) {
+        const float safeSpeed = std::clamp(speedRatio, 0.25f, 4.0f);
+        const int32_t maxOut = (int32_t)std::ceil((double)inFrames / (double)safeSpeed) + 4096;
+        std::vector<float> stretched((size_t)maxOut * 2, 0.0f);
+        int32_t outFrames = 0;
+        furina_dsp_wsola_stretch_pitch(
+            _editorPcmBuffer.data(), (int32_t)inFrames,
+            stretched.data(), maxOut, &outFrames,
+            speedRatio, pitchSemitones, sr
+        );
+        if (outFrames > 0) {
+            stretched.resize((size_t)outFrames * 2);
+            _editorPcmBuffer = std::move(stretched);
+        }
+    }
+
+    const int64_t newTotal = (int64_t)(_editorPcmBuffer.size() / 2);
+    _editorTotalFrames.store(newTotal, std::memory_order_release);
+    const int64_t curPos = _editorPlayheadFrame.load(std::memory_order_acquire);
+    _editorPlayheadFrame.store(std::clamp<int64_t>(curPos, 0, newTotal), std::memory_order_release);
+    _editorInsightDirty.store(true, std::memory_order_release);
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return YES;
+}
+
+- (BOOL)editorUndo {
+    [self editorPausePreview];
+    os_unfair_lock_lock(&_editorRenderLock);
+    if (_editorUndoStack.empty()) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    _editorRedoStack.push_back(std::move(_editorPcmBuffer));
+    if (_editorRedoStack.size() > 12) {
+        _editorRedoStack.erase(_editorRedoStack.begin());
+    }
+    _editorPcmBuffer = std::move(_editorUndoStack.back());
+    _editorUndoStack.pop_back();
+    const int64_t newTotal = (int64_t)(_editorPcmBuffer.size() / 2);
+    _editorTotalFrames.store(newTotal, std::memory_order_release);
+    const int64_t curPos = _editorPlayheadFrame.load(std::memory_order_acquire);
+    _editorPlayheadFrame.store(std::clamp<int64_t>(curPos, 0, newTotal), std::memory_order_release);
+    _editorInsightDirty.store(true, std::memory_order_release);
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return YES;
+}
+
+- (BOOL)editorRedo {
+    [self editorPausePreview];
+    os_unfair_lock_lock(&_editorRenderLock);
+    if (_editorRedoStack.empty()) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        return NO;
+    }
+    _editorUndoStack.push_back(std::move(_editorPcmBuffer));
+    if (_editorUndoStack.size() > 12) {
+        _editorUndoStack.erase(_editorUndoStack.begin());
+    }
+    _editorPcmBuffer = std::move(_editorRedoStack.back());
+    _editorRedoStack.pop_back();
+    const int64_t newTotal = (int64_t)(_editorPcmBuffer.size() / 2);
+    _editorTotalFrames.store(newTotal, std::memory_order_release);
+    const int64_t curPos = _editorPlayheadFrame.load(std::memory_order_acquire);
+    _editorPlayheadFrame.store(std::clamp<int64_t>(curPos, 0, newTotal), std::memory_order_release);
+    _editorInsightDirty.store(true, std::memory_order_release);
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return YES;
+}
+
+- (nullable FurinaAuditionEnvelope *)editorComputeCurrentEnvelopeWithBuckets:(NSInteger)bucketCount {
+    std::vector<float> copy;
+    double sr = 48000.0;
+    os_unfair_lock_lock(&_editorRenderLock);
+    copy = _editorPcmBuffer;
+    sr = _editorSampleRate;
+    os_unfair_lock_unlock(&_editorRenderLock);
+    if (copy.empty()) return nil;
+    return ComputeAuditionEnvelopeFromPcm(copy, sr, bucketCount);
+}
+
+- (BOOL)editorExportWavToURL:(NSURL *)destURL error:(NSError **)error {
+    std::vector<float> copy;
+    double sr = 48000.0;
+    os_unfair_lock_lock(&_editorRenderLock);
+    copy = _editorPcmBuffer;
+    sr = _editorSampleRate;
+    os_unfair_lock_unlock(&_editorRenderLock);
+    return WriteStereoWavToURL(destURL, copy, sr, error);
+}
+
+- (BOOL)setupEditorAudioEngineIfNeeded {
+    const double sr = _editorSampleRate > 0.0 ? _editorSampleRate : 48000.0;
+    if (_editorAudioEngine && std::fabs(_editorEngineSampleRate - sr) < 1.0) {
+        return YES;
+    }
+    if (_editorAudioEngine) {
+        [_editorAudioEngine stop];
+        _editorAudioEngine = nil;
+        _editorSourceNode = nil;
+        _editorTimePitch = nil;
+    }
+
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:sr channels:2];
+    if (!format) return NO;
+
+    _editorAudioEngine = [[AVAudioEngine alloc] init];
+    _editorTimePitch = [[AVAudioUnitTimePitch alloc] init];
+    __weak FurinaAudioEngineBridge *weakSelf = self;
+    _editorSourceNode = [[AVAudioSourceNode alloc] initWithFormat:format renderBlock:^OSStatus(
+        BOOL *isSilence, const AudioTimeStamp *timestamp, AVAudioFrameCount frameCount, AudioBufferList *outputData) {
+        (void)timestamp;
+        __strong FurinaAudioEngineBridge *strongSelf = weakSelf;
+        if (!strongSelf || !outputData || outputData->mNumberBuffers == 0) {
+            if (isSilence) *isSilence = YES;
+            return noErr;
+        }
+        BOOL hasAudio = [strongSelf renderEditorFrames:frameCount intoBufferList:outputData];
+        if (isSilence) *isSilence = !hasAudio;
+        return noErr;
+    }];
+
+    [_editorAudioEngine attachNode:_editorSourceNode];
+    [_editorAudioEngine attachNode:_editorTimePitch];
+    [_editorAudioEngine connect:_editorSourceNode to:_editorTimePitch format:format];
+    [_editorAudioEngine connect:_editorTimePitch to:_editorAudioEngine.mainMixerNode format:format];
+    [_editorAudioEngine prepare];
+    _editorEngineSampleRate = sr;
+    return YES;
+}
+
+- (BOOL)renderEditorFrames:(AVAudioFrameCount)frameCount intoBufferList:(AudioBufferList *)outputData {
+    auto zeroOutput = [&]() {
+        for (UInt32 b = 0; b < outputData->mNumberBuffers; ++b) {
+            if (outputData->mBuffers[b].mData && outputData->mBuffers[b].mDataByteSize > 0) {
+                std::memset(outputData->mBuffers[b].mData, 0, outputData->mBuffers[b].mDataByteSize);
+            }
+        }
+    };
+
+    if (!_bridgeAlive.load(std::memory_order_acquire) || !_editorPlaying.load(std::memory_order_acquire)) {
+        zeroOutput();
+        return NO;
+    }
+    if (!os_unfair_lock_trylock(&_editorRenderLock)) {
+        zeroOutput();
+        return NO;
+    }
+    if (_editorPcmBuffer.empty() || !_editorPlaying.load(std::memory_order_acquire)) {
+        os_unfair_lock_unlock(&_editorRenderLock);
+        zeroOutput();
+        return NO;
+    }
+
+    const UInt32 safeFrames = std::min<UInt32>((UInt32)frameCount, (UInt32)(_editorPreviewScratch.size() / 2));
+    const int64_t total = (int64_t)(_editorPcmBuffer.size() / 2);
+    int64_t pos = _editorPlayheadFrame.load(std::memory_order_acquire);
+    const int64_t avail = std::max<int64_t>(0, total - pos);
+    const UInt32 toCopy = (UInt32)std::min<int64_t>(avail, (int64_t)safeFrames);
+
+    if (toCopy > 0) {
+        std::memcpy(_editorPreviewScratch.data(), _editorPcmBuffer.data() + pos * 2, (size_t)toCopy * 2 * sizeof(float));
+        pos += toCopy;
+        _editorPlayheadFrame.store(pos, std::memory_order_release);
+    }
+    if (toCopy < safeFrames) {
+        std::memset(_editorPreviewScratch.data() + toCopy * 2, 0, (size_t)(safeFrames - toCopy) * 2 * sizeof(float));
+    }
+
+    if (_editorDsp && safeFrames > 0) {
+        furina_dsp_process_interleaved(_editorDsp, _editorPreviewScratch.data(), (int32_t)safeFrames);
+    }
+
+    if (outputData->mNumberBuffers >= 2) {
+        float *outL = (float *)outputData->mBuffers[0].mData;
+        float *outR = (float *)outputData->mBuffers[1].mData;
+        for (UInt32 i = 0; i < safeFrames; ++i) {
+            if (outL) outL[i] = _editorPreviewScratch[i * 2];
+            if (outR) outR[i] = _editorPreviewScratch[i * 2 + 1];
+        }
+        for (UInt32 i = safeFrames; i < frameCount; ++i) {
+            if (outL) outL[i] = 0.0f;
+            if (outR) outR[i] = 0.0f;
+        }
+    } else if (outputData->mNumberBuffers == 1 && outputData->mBuffers[0].mData) {
+        float *outInterleaved = (float *)outputData->mBuffers[0].mData;
+        const UInt32 ch = std::max<UInt32>(1, outputData->mBuffers[0].mNumberChannels);
+        if (ch == 2) {
+            std::memcpy(outInterleaved, _editorPreviewScratch.data(), (size_t)safeFrames * 2 * sizeof(float));
+            if (safeFrames < frameCount) {
+                std::memset(outInterleaved + safeFrames * 2, 0, (size_t)(frameCount - safeFrames) * 2 * sizeof(float));
+            }
+        } else {
+            for (UInt32 i = 0; i < safeFrames; ++i) {
+                outInterleaved[i] = 0.5f * (_editorPreviewScratch[i * 2] + _editorPreviewScratch[i * 2 + 1]);
+            }
+            for (UInt32 i = safeFrames; i < frameCount; ++i) {
+                outInterleaved[i] = 0.0f;
+            }
+        }
+    }
+
+    const bool reachedEnd = (pos >= total && total > 0);
+    if (reachedEnd) {
+        _editorPlaying.store(false, std::memory_order_release);
+    }
+    os_unfair_lock_unlock(&_editorRenderLock);
+
+    if (reachedEnd) {
+        __weak FurinaAudioEngineBridge *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong FurinaAudioEngineBridge *strongSelf = weakSelf;
+            if (strongSelf && !strongSelf->_editorPlaying.load(std::memory_order_acquire) && strongSelf->_editorAudioEngine) {
+                [strongSelf->_editorAudioEngine pause];
+            }
+        });
+    }
+    return toCopy > 0;
+}
+
+- (void)editorPlayPreviewFromSeconds:(double)startSec
+                          speedRatio:(float)speed
+                      pitchSemitones:(float)pitch
+                          liveConfig:(const FurinaDspConfig *)liveConfig {
+    if (_editorTotalFrames.load(std::memory_order_acquire) <= 0) return;
+    if (![self setupEditorAudioEngineIfNeeded]) return;
+
+    [self editorUpdateLiveConfig:liveConfig speedRatio:speed pitchSemitones:pitch];
+    [self editorSeekPreviewSeconds:startSec];
+
+    if (_editorDsp) {
+        furina_dsp_reset(_editorDsp);
+    }
+
+    _editorPlaying.store(true, std::memory_order_release);
+    NSError *startErr = nil;
+    if (![_editorAudioEngine isRunning]) {
+        if (![_editorAudioEngine startAndReturnError:&startErr]) {
+            _editorPlaying.store(false, std::memory_order_release);
+        }
+    }
+}
+
+- (void)editorPausePreview {
+    _editorPlaying.store(false, std::memory_order_release);
+    if (_editorAudioEngine && [_editorAudioEngine isRunning]) {
+        [_editorAudioEngine pause];
+    }
+}
+
+- (void)editorStopPreview {
+    _editorPlaying.store(false, std::memory_order_release);
+    if (_editorAudioEngine && [_editorAudioEngine isRunning]) {
+        [_editorAudioEngine stop];
+    }
+    _editorPlayheadFrame.store(0, std::memory_order_release);
+    if (_editorDsp) {
+        furina_dsp_reset(_editorDsp);
+    }
+    _editorInsightDirty.store(true, std::memory_order_release);
+}
+
+- (void)editorSeekPreviewSeconds:(double)seconds {
+    const int64_t total = _editorTotalFrames.load(std::memory_order_acquire);
+    const int64_t target = (int64_t)std::clamp(seconds * _editorSampleRate, 0.0, (double)std::max<int64_t>(0, total));
+    _editorPlayheadFrame.store(target, std::memory_order_release);
+    if (_editorDsp) {
+        furina_dsp_reset(_editorDsp);
+    }
+    _editorInsightDirty.store(true, std::memory_order_release);
+}
+
+- (void)editorUpdateLiveConfig:(const FurinaDspConfig *)liveConfig speedRatio:(float)speed pitchSemitones:(float)pitch {
+    if (_editorTimePitch) {
+        _editorTimePitch.rate = std::clamp(speed, 0.25f, 4.0f);
+        _editorTimePitch.pitch = std::clamp(pitch, -24.0f, 24.0f) * 100.0f;
+    }
+    if (_editorDsp && liveConfig) {
+        FurinaDspConfig cfg = *liveConfig;
+        cfg.sampleRate = std::max(8000, (int32_t)std::llround(_editorSampleRate));
+        furina_dsp_update_config(_editorDsp, &cfg);
+    }
+}
+
+- (void)feedPausedEditorInsightIfDirtyLocked {
+    if (!_editorDsp) return;
+    if (!_editorPlaying.load(std::memory_order_acquire) && _editorInsightDirty.exchange(false, std::memory_order_acq_rel)) {
+        os_unfair_lock_lock(&_editorRenderLock);
+        if (!_editorPcmBuffer.empty() && !_editorPlaying.load(std::memory_order_acquire)) {
+            const int64_t total = (int64_t)(_editorPcmBuffer.size() / 2);
+            const int64_t pos = _editorPlayheadFrame.load(std::memory_order_acquire);
+            const int32_t window = (int32_t)std::min<int64_t>(8192, total);
+            const int64_t start = std::clamp<int64_t>(pos, 0, std::max<int64_t>(0, total - window));
+            furina_dsp_push_insight_samples(_editorDsp, _editorPcmBuffer.data() + start * 2, window);
+        }
+        os_unfair_lock_unlock(&_editorRenderLock);
+    }
+}
+
+- (FurinaInsightSnapshot)editorCurrentInsightSnapshot {
+    FurinaInsightSnapshot snap = {};
+    if (!_editorDsp) return snap;
+    [self feedPausedEditorInsightIfDirtyLocked];
+    furina_dsp_get_insight_snapshot(_editorDsp, &snap);
+    return snap;
+}
+
+- (FurinaInsightProFrame)currentInsightProFrame {
+    FurinaInsightProFrame frame = {};
+    if (_dsp) {
+        furina_dsp_get_insight_pro_frame(_dsp, &frame);
+    }
+    return frame;
+}
+
+- (void)resetInsightProMeters {
+    if (_dsp) {
+        furina_dsp_reset_insight_pro(_dsp);
+    }
+}
+
+- (FurinaInsightProFrame)editorCurrentInsightProFrame {
+    FurinaInsightProFrame frame = {};
+    if (!_editorDsp) return frame;
+    [self feedPausedEditorInsightIfDirtyLocked];
+    furina_dsp_get_insight_pro_frame(_editorDsp, &frame);
+    return frame;
+}
+
+- (void)editorResetInsightProMeters {
+    if (_editorDsp) {
+        furina_dsp_reset_insight_pro(_editorDsp);
+    }
+}
+
 @end
 
 static OSStatus FurinaRenderCallback(
@@ -1279,7 +2329,7 @@ static OSStatus FurinaRenderCallback(
     (void)ioActionFlags;
     (void)inTimeStamp;
     (void)inBusNumber;
-    FurinaAudioEngineBridge *bridge = (__bridge FurinaAudioEngineBridge *)inRefCon;
+    __unsafe_unretained FurinaAudioEngineBridge *bridge = (__bridge FurinaAudioEngineBridge *)inRefCon;
     if (!bridge || !ioData || ioData->mNumberBuffers == 0) {
         return noErr;
     }
@@ -1287,5 +2337,24 @@ static OSStatus FurinaRenderCallback(
     if (outBuf) {
         [bridge renderFrames:inNumberFrames intoBuffer:outBuf];
     }
+    return noErr;
+}
+
+static OSStatus FurinaTimePitchInputCallback(
+    void *inRefCon,
+    AudioUnitRenderActionFlags *ioActionFlags,
+    const AudioTimeStamp *inTimeStamp,
+    UInt32 inBusNumber,
+    UInt32 inNumberFrames,
+    AudioBufferList *ioData
+) {
+    (void)ioActionFlags;
+    (void)inTimeStamp;
+    (void)inBusNumber;
+    __unsafe_unretained FurinaAudioEngineBridge *bridge = (__bridge FurinaAudioEngineBridge *)inRefCon;
+    if (!bridge || !ioData || ioData->mNumberBuffers == 0) {
+        return noErr;
+    }
+    [bridge provideTimePitchInput:inNumberFrames bufferList:ioData];
     return noErr;
 }

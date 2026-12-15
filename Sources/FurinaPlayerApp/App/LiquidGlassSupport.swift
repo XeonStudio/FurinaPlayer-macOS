@@ -20,6 +20,7 @@ struct LiquidGlassBackground: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .underWindowBackground
     var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
     var isEnabled: Bool = true
+    var isLight: Bool = false
     var fallbackColor: NSColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.12, alpha: 0.96)
 
     func makeNSView(context: Context) -> NSView {
@@ -28,6 +29,7 @@ struct LiquidGlassBackground: NSViewRepresentable {
             v.material = material
             v.blendingMode = blendingMode
             v.state = .active
+            v.appearance = NSAppearance(named: isLight ? .aqua : .darkAqua)
             v.wantsLayer = true
             return v
         } else {
@@ -40,9 +42,20 @@ struct LiquidGlassBackground: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         if let effectView = nsView as? NSVisualEffectView {
-            effectView.material = material
-            effectView.blendingMode = blendingMode
-            effectView.state = (isEnabled && LiquidGlassSupport.isSupported) ? .active : .inactive
+            if effectView.material != material {
+                effectView.material = material
+            }
+            if effectView.blendingMode != blendingMode {
+                effectView.blendingMode = blendingMode
+            }
+            let targetState: NSVisualEffectView.State = (isEnabled && LiquidGlassSupport.isSupported) ? .active : .inactive
+            if effectView.state != targetState {
+                effectView.state = targetState
+            }
+            let targetAppearanceName: NSAppearance.Name = isLight ? .aqua : .darkAqua
+            if effectView.appearance?.name != targetAppearanceName {
+                effectView.appearance = NSAppearance(named: targetAppearanceName)
+            }
         } else {
             nsView.layer?.backgroundColor = fallbackColor.cgColor
         }

@@ -197,24 +197,49 @@ final class LibraryStore {
         return stats
     }
 
-    func scanFolders(_ folderPaths: [String]) async -> [TrackItem] {
-        let discoveredURLs = collectAudioURLs(in: folderPaths)
-        for url in discoveredURLs {
-            let item = await extractTrackMetadata(url: url)
-            upsertTrack(item)
+    static func canonicalPath(for path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    static func normalizedSignature(title: String, artist: String, durationSeconds: Double) -> String? {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let a = artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !t.isEmpty,
+              !a.isEmpty,
+              a != "unknown artist",
+              a != "未知艺术家",
+              durationSeconds >= 5.0 else {
+            return nil
         }
-        return fetchAllTracks()
+        let durBucket = Int((durationSeconds / 2.0).rounded()) * 2
+        return "\(t)|\(a)|\(durBucket)"
+    }
+
+    func scanFolders(
+        _ folderPaths: [String],
+        deduplicate: Bool = true,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async -> (tracks: [TrackItem], summary: LibraryImportSummary) {
+        let discoveredURLs = collectAudioURLs(in: folderPaths)
+        return await importURLsOptimized(discoveredURLs, deduplicate: deduplicate, updateExistingPaths: true, onProgress: onProgress)
     }
 
     private func collectAudioURLs(in folderPaths: [String]) -> [URL] {
         var discoveredURLs: [URL] = []
+        var seenCanonicalPaths = Set<String>()
         let fm = FileManager.default
         for folder in folderPaths {
-            let url = URL(fileURLWithPath: folder)
-            if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            let url = URL(fileURLWithPath: Self.canonicalPath(for: folder))
+            if let enumerator = fm.enumerator(
+                at: url,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) {
                 for case let fileURL as URL in enumerator {
-                    if supportedExtensions.contains(fileURL.pathExtension.lowercased()) {
-                        discoveredURLs.append(fileURL)
+                    guard supportedExtensions.contains(fileURL.pathExtension.lowercased()) else { continue }
+                    let canon = Self.canonicalPath(for: fileURL.path)
+                    if seenCanonicalPaths.insert(canon).inserted {
+                        discoveredURLs.append(URL(fileURLWithPath: canon))
                     }
                 }
             }
@@ -222,44 +247,323 @@ final class LibraryStore {
         return discoveredURLs
     }
 
-    func importSingleFiles(_ urls: [URL]) async -> [TrackItem] {
+    func importSingleFiles(
+        _ urls: [URL],
+        deduplicate: Bool = true,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async -> (tracks: [TrackItem], summary: LibraryImportSummary) {
+        var filtered: [URL] = []
+        var seen = Set<String>()
         for url in urls where supportedExtensions.contains(url.pathExtension.lowercased()) {
-            let item = await extractTrackMetadata(url: url)
-            upsertTrack(item)
+            let canon = Self.canonicalPath(for: url.path)
+            if seen.insert(canon).inserted {
+                filtered.append(URL(fileURLWithPath: canon))
+            }
         }
-        return fetchAllTracks()
+        return await importURLsOptimized(filtered, deduplicate: deduplicate, updateExistingPaths: false, onProgress: onProgress)
+    }
+
+    private func importURLsOptimized(
+        _ urls: [URL],
+        deduplicate: Bool,
+        updateExistingPaths: Bool,
+        onProgress: (@Sendable (Int, Int) -> Void)?
+    ) async -> (tracks: [TrackItem], summary: LibraryImportSummary) {
+        let start = Date()
+        let existing = fetchAllTracks()
+        var existingByPath: [String: TrackItem] = [:]
+        var existingSignatures = Set<String>()
+        for item in existing {
+            let canon = Self.canonicalPath(for: item.filePath)
+            existingByPath[canon] = item
+            if let sig = Self.normalizedSignature(title: item.title, artist: item.artist, durationSeconds: item.durationSeconds) {
+                existingSignatures.insert(sig)
+            }
+        }
+
+        // Filter URLs already present when not explicitly rescanning folders
+        var candidateURLs: [URL] = []
+        var skippedPathDuplicates = 0
+        for url in urls {
+            let canon = Self.canonicalPath(for: url.path)
+            if existingByPath[canon] != nil && !updateExistingPaths {
+                skippedPathDuplicates += 1
+            } else {
+                candidateURLs.append(URL(fileURLWithPath: canon))
+            }
+        }
+
+        let totalCount = candidateURLs.count
+        var parsedItems: [TrackItem] = []
+        parsedItems.reserveCapacity(totalCount)
+        let batchSize = 48
+        let maxConcurrency = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        var processed = 0
+
+        for chunkStart in stride(from: 0, to: candidateURLs.count, by: batchSize) {
+            let chunkEnd = min(chunkStart + batchSize, candidateURLs.count)
+            let slice = Array(candidateURLs[chunkStart..<chunkEnd])
+
+            let chunkResults = await withTaskGroup(of: TrackItem?.self) { group -> [TrackItem] in
+                var iterator = slice.makeIterator()
+                for _ in 0..<maxConcurrency {
+                    if let nextURL = iterator.next() {
+                        group.addTask { await self.extractTrackMetadata(url: nextURL) }
+                    }
+                }
+                var out: [TrackItem] = []
+                out.reserveCapacity(slice.count)
+                while let result = await group.next() {
+                    if let item = result {
+                        out.append(item)
+                    }
+                    if let nextURL = iterator.next() {
+                        group.addTask { await self.extractTrackMetadata(url: nextURL) }
+                    }
+                }
+                return out
+            }
+
+            var batchToWrite: [TrackItem] = []
+            batchToWrite.reserveCapacity(chunkResults.count)
+            for item in chunkResults {
+                let canon = Self.canonicalPath(for: item.filePath)
+                let isPathUpdate = existingByPath[canon] != nil
+                if !isPathUpdate, deduplicate,
+                   let sig = Self.normalizedSignature(title: item.title, artist: item.artist, durationSeconds: item.durationSeconds) {
+                    if existingSignatures.contains(sig) {
+                        skippedPathDuplicates += 1
+                        continue
+                    }
+                    existingSignatures.insert(sig)
+                }
+                if !isPathUpdate {
+                    existingByPath[canon] = item
+                }
+                batchToWrite.append(item)
+                parsedItems.append(item)
+            }
+
+            upsertTracksBatch(batchToWrite)
+            processed += slice.count
+            onProgress?(processed, totalCount)
+        }
+
+        let newCount = parsedItems.filter { item in
+            let canon = Self.canonicalPath(for: item.filePath)
+            return existing.allSatisfy { Self.canonicalPath(for: $0.filePath) != canon }
+        }.count
+        let updatedCount = max(0, parsedItems.count - newCount)
+
+        let summary = LibraryImportSummary(
+            totalDiscovered: urls.count,
+            importedCount: newCount,
+            updatedCount: updatedCount,
+            duplicateSkippedCount: skippedPathDuplicates,
+            elapsedSeconds: Date().timeIntervalSince(start),
+            completedAt: Date()
+        )
+        return (fetchAllTracks(), summary)
     }
 
     func loadArtwork(for filePath: String) async -> Data? {
         return await AudioMetadataReader.extractArtwork(url: URL(fileURLWithPath: filePath))
     }
 
-    func reparseMissingMetadata(for tracks: [TrackItem]) async -> [TrackItem] {
-        var updated = false
-        for track in tracks {
-            if track.artist == "Unknown Artist" || track.album == "Unknown Album" || track.durationSeconds <= 0.1 {
-                let url = track.fileURL
-                if FileManager.default.fileExists(atPath: url.path) {
-                    let item = await extractTrackMetadata(url: url)
-                    upsertTrack(item)
-                    updated = true
+    func updateTrackMetadata(trackId: String, title: String, artist: String, album: String) {
+        queue.sync {
+            guard let db = db else { return }
+            let sql = "UPDATE tracks SET title = ?, artist = ?, album = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                sqlite3_bind_text(stmt, 1, title, -1, transient)
+                sqlite3_bind_text(stmt, 2, artist, -1, transient)
+                sqlite3_bind_text(stmt, 3, album, -1, transient)
+                sqlite3_bind_text(stmt, 4, trackId, -1, transient)
+                sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    func inspectIntegrity() async -> LibraryIntegrityReport {
+        let all = fetchAllTracks()
+        let fm = FileManager.default
+        var missingFiles: [TrackItem] = []
+        var duplicates: [TrackItem] = []
+        var seenPaths = Set<String>()
+        var seenSignatures = Set<String>()
+        var missingMeta = 0
+        var missingArt = 0
+        var missingLyrics = 0
+
+        for track in all {
+            let canon = Self.canonicalPath(for: track.filePath)
+            let exists = fm.fileExists(atPath: canon)
+            if !exists {
+                missingFiles.append(track)
+            } else {
+                var isDup = !seenPaths.insert(canon).inserted
+                if !isDup, let sig = Self.normalizedSignature(title: track.title, artist: track.artist, durationSeconds: track.durationSeconds) {
+                    if !seenSignatures.insert(sig).inserted {
+                        isDup = true
+                    }
+                }
+                if isDup {
+                    duplicates.append(track)
+                }
+            }
+
+            if track.artist == "Unknown Artist" || track.artist == "未知艺术家" || track.artist.isEmpty || track.album == "Unknown Album" || track.album == "未知专辑" || track.album.isEmpty {
+                missingMeta += 1
+            }
+
+            let hasArtCache = SettingsStore.shared.hasCachedArtwork(for: track.id)
+            if !hasArtCache {
+                if exists, await AudioMetadataReader.extractArtwork(url: URL(fileURLWithPath: canon)) == nil {
+                    missingArt += 1
+                } else if !exists {
+                    missingArt += 1
+                }
+            }
+
+            let hasLrcCache = SettingsStore.shared.hasCachedLyrics(for: track.id)
+            if !hasLrcCache {
+                if !exists || LyricParser.loadLyrics(for: URL(fileURLWithPath: canon)).isEmpty {
+                    missingLyrics += 1
                 }
             }
         }
-        return updated ? fetchAllTracks() : tracks
+
+        let healthy = max(0, all.count - missingFiles.count - duplicates.count)
+        return LibraryIntegrityReport(
+            totalTracks: all.count,
+            healthyCount: healthy,
+            missingFiles: missingFiles,
+            duplicateTracks: duplicates,
+            missingMetadataCount: missingMeta,
+            missingArtworkCount: missingArt,
+            missingLyricsCount: missingLyrics,
+            checkedAt: Date()
+        )
+    }
+
+    func removeTracks(ids: [String]) -> [TrackItem] {
+        guard !ids.isEmpty else { return fetchAllTracks() }
+        queue.sync {
+            guard let db = db else { return }
+            sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil)
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "DELETE FROM tracks WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+                for id in ids {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_text(stmt, 1, id, -1, transient)
+                    sqlite3_step(stmt)
+                }
+            }
+            sqlite3_finalize(stmt)
+            sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+        }
+        return fetchAllTracks()
+    }
+
+    func rebuildLibrary(
+        folderPaths: [String],
+        existingTracks: [TrackItem],
+        deduplicate: Bool,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async -> (tracks: [TrackItem], summary: LibraryImportSummary) {
+        // Snapshot user engagement stats before wiping
+        var preservedStats: [String: (isFav: Bool, plays: Int, addedAt: Double)] = [:]
+        for t in existingTracks {
+            preservedStats[Self.canonicalPath(for: t.filePath)] = (t.isFavorite, t.playCount, t.addedAt)
+        }
+
+        // Gather URLs from watched folders plus standalone existing local files
+        var urlSet = collectAudioURLs(in: folderPaths)
+        var canonSeen = Set(urlSet.map { Self.canonicalPath(for: $0.path) })
+        let fm = FileManager.default
+        for t in existingTracks where !t.isStreaming {
+            let canon = Self.canonicalPath(for: t.filePath)
+            if fm.fileExists(atPath: canon), canonSeen.insert(canon).inserted {
+                urlSet.append(URL(fileURLWithPath: canon))
+            }
+        }
+
+        queue.sync {
+            guard let db = db else { return }
+            sqlite3_exec(db, "DELETE FROM tracks;", nil, nil, nil)
+        }
+
+        let (rebuilt, summary) = await importURLsOptimized(urlSet, deduplicate: deduplicate, updateExistingPaths: true, onProgress: onProgress)
+
+        // Restore favorite & play counts in one transaction
+        queue.sync {
+            guard let db = db else { return }
+            sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil)
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "UPDATE tracks SET is_favorite = ?, play_count = ?, added_at = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+                for t in rebuilt {
+                    if let saved = preservedStats[Self.canonicalPath(for: t.filePath)] {
+                        sqlite3_reset(stmt)
+                        sqlite3_clear_bindings(stmt)
+                        sqlite3_bind_int(stmt, 1, saved.isFav ? 1 : 0)
+                        sqlite3_bind_int(stmt, 2, Int32(saved.plays))
+                        sqlite3_bind_double(stmt, 3, saved.addedAt > 0 ? saved.addedAt : t.addedAt)
+                        sqlite3_bind_text(stmt, 4, t.id, -1, transient)
+                        sqlite3_step(stmt)
+                    }
+                }
+            }
+            sqlite3_finalize(stmt)
+            sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+        }
+
+        return (fetchAllTracks(), summary)
+    }
+
+    func wipeAllDatabaseData() {
+        queue.sync {
+            guard let db = db else { return }
+            sqlite3_exec(db, "DELETE FROM tracks;", nil, nil, nil)
+            sqlite3_exec(db, "DELETE FROM play_history;", nil, nil, nil)
+            sqlite3_exec(db, "VACUUM;", nil, nil, nil)
+        }
+    }
+
+    func reparseMissingMetadata(for tracks: [TrackItem]) async -> [TrackItem] {
+        var missingBatch: [TrackItem] = []
+        for track in tracks {
+            if track.artist == "Unknown Artist" || track.artist == "未知艺术家" || track.album == "Unknown Album" || track.album == "未知专辑" || track.durationSeconds <= 0.1 {
+                let url = track.fileURL
+                if FileManager.default.fileExists(atPath: url.path) {
+                    let item = await extractTrackMetadata(url: url)
+                    missingBatch.append(item)
+                }
+            }
+        }
+        guard !missingBatch.isEmpty else { return tracks }
+        upsertTracksBatch(missingBatch)
+        return fetchAllTracks()
     }
 
     private func extractTrackMetadata(url: URL) async -> TrackItem {
-        let meta = await AudioMetadataReader.parseMetadata(url: url, includeArtwork: false)
+        let canon = Self.canonicalPath(for: url.path)
+        let canonURL = URL(fileURLWithPath: canon)
+        let meta = await AudioMetadataReader.parseMetadata(url: canonURL, includeArtwork: false)
         return TrackItem(
-            id: url.path,
-            filePath: url.path,
+            id: canon,
+            filePath: canon,
             title: meta.title,
             artist: meta.artist,
             album: meta.album,
             durationSeconds: meta.durationSeconds,
             sampleRate: meta.sampleRate,
-            format: url.pathExtension.uppercased(),
+            format: canonURL.pathExtension.uppercased(),
             artworkData: nil,
             isFavorite: false,
             playCount: 0,
@@ -267,9 +571,11 @@ final class LibraryStore {
         )
     }
 
-    private func upsertTrack(_ item: TrackItem) {
+    private func upsertTracksBatch(_ items: [TrackItem]) {
+        guard !items.isEmpty else { return }
         queue.sync {
             guard let db = db else { return }
+            sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil)
             let sql = """
             INSERT INTO tracks (id, file_path, title, artist, album, duration, sample_rate, format, is_favorite, play_count, added_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
@@ -284,18 +590,23 @@ final class LibraryStore {
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-                sqlite3_bind_text(stmt, 1, item.id, -1, transient)
-                sqlite3_bind_text(stmt, 2, item.filePath, -1, transient)
-                sqlite3_bind_text(stmt, 3, item.title, -1, transient)
-                sqlite3_bind_text(stmt, 4, item.artist, -1, transient)
-                sqlite3_bind_text(stmt, 5, item.album, -1, transient)
-                sqlite3_bind_double(stmt, 6, item.durationSeconds)
-                sqlite3_bind_int(stmt, 7, Int32(item.sampleRate))
-                sqlite3_bind_text(stmt, 8, item.format, -1, transient)
-                sqlite3_bind_double(stmt, 9, item.addedAt)
-                sqlite3_step(stmt)
+                for item in items {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_text(stmt, 1, item.id, -1, transient)
+                    sqlite3_bind_text(stmt, 2, item.filePath, -1, transient)
+                    sqlite3_bind_text(stmt, 3, item.title, -1, transient)
+                    sqlite3_bind_text(stmt, 4, item.artist, -1, transient)
+                    sqlite3_bind_text(stmt, 5, item.album, -1, transient)
+                    sqlite3_bind_double(stmt, 6, item.durationSeconds)
+                    sqlite3_bind_int(stmt, 7, Int32(item.sampleRate))
+                    sqlite3_bind_text(stmt, 8, item.format, -1, transient)
+                    sqlite3_bind_double(stmt, 9, item.addedAt)
+                    sqlite3_step(stmt)
+                }
             }
             sqlite3_finalize(stmt)
+            sqlite3_exec(db, "COMMIT;", nil, nil, nil)
         }
     }
 }

@@ -38,6 +38,8 @@ let package = Package(
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("AudioUnit"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("MediaToolbox"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("Accelerate"),
                 .linkedFramework("Foundation"),
@@ -64,7 +66,7 @@ let package = Package(
         ),
         .testTarget(
             name: "FurinaDspTests",
-            dependencies: ["FurinaCoreDSP"],
+            dependencies: ["FurinaCoreDSP", "FurinaAudioBridge"],
             path: "Tests/FurinaDspTests"
         )
     ],

@@ -33,9 +33,6 @@
   } else {
     purgeLegacyRack();
   }
-  try {
-    new MutationObserver(() => { purgeLegacyRack(); }).observe(document.documentElement, { childList: true, subtree: true });
-  } catch {}
 
   // ── helpers ───────────────────────────────────────────────────────────────
   const el = (id) => document.getElementById(id);
@@ -3282,8 +3279,26 @@
     return clamp(Math.round(duration / quality.divisor), quality.min, quality.max);
   };
 
-  // ── canvas helpers (DPR aware, resize driven) ────────────────────────────
+  // ── canvas helpers (DPR aware, ResizeObserver driven) ───────────────────
   const canvases = new Map();
+  let canvasResizeObserver = null;
+  function ensureCanvasResizeObserver() {
+    if (canvasResizeObserver || typeof ResizeObserver === "undefined") return;
+    canvasResizeObserver = new ResizeObserver((entries) => {
+      let changed = false;
+      for (const item of entries) {
+        const id = item.target?.id;
+        const entry = id ? canvases.get(id) : null;
+        if (entry) {
+          resizeCanvas(entry, item.contentRect);
+          changed = true;
+        }
+      }
+      if (changed) {
+        wakeAnimationLoop();
+      }
+    });
+  }
   function setupCanvas(id) {
     const canvas = el(id);
     if (!canvas) return null;
@@ -3298,10 +3313,14 @@
     };
     canvases.set(id, entry);
     resizeCanvas(entry);
+    ensureCanvasResizeObserver();
+    if (canvasResizeObserver) {
+      canvasResizeObserver.observe(canvas);
+    }
     return entry;
   }
-  function resizeCanvas(entry) {
-    const rect = entry.canvas.getBoundingClientRect();
+  function resizeCanvas(entry, contentRect = null) {
+    const rect = contentRect || entry.canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(1, Math.floor(rect.width));
     const h = Math.max(1, Math.floor(rect.height));
@@ -3318,7 +3337,7 @@
     return entry;
   }
   function resizeAll() {
-    canvases.forEach(resizeCanvas);
+    canvases.forEach((entry) => resizeCanvas(entry));
     const scrollContainer = el("lyrics-scroll");
     const list = el("lyrics-list");
     if (scrollContainer && list && lyricState.lines.length > 0) {
@@ -3327,6 +3346,7 @@
       list.style.paddingBottom = `${Math.floor(vh * 0.52)}px`;
       lyricState.needsRecenter = true;
     }
+    wakeAnimationLoop();
   }
 
   const isLightMode = () =>
@@ -3362,13 +3382,8 @@
       waveEntry.layerKey = null;
     }
 
-    // Force re-render of all visualizers
-    renderNavigator();
-    renderRuler();
-    renderWaveform();
-    renderSpectrum();
-    renderRadar();
-    renderSoundField();
+    // Force re-render of all visualizers on next frame
+    wakeAnimationLoop();
 
     try {
       localStorage.setItem("furinaplayer:audition:themeMode", target);
@@ -3456,8 +3471,7 @@
       waveEntry.layerKey = null;
     }
 
-    renderNavigator();
-    renderWaveform();
+    wakeAnimationLoop();
 
     try {
       localStorage.setItem("furinaplayer:audition:waveColor", target);
@@ -3560,16 +3574,6 @@
     saveTimer = window.setTimeout(() => {
       saveTimer = null;
       void command("storage:set", { key: "history", value: state.history.slice(0, MAX_HISTORY) });
-      const dump = { _v: 3 };
-      const entries = [...state.envelopes.entries()].slice(-MAX_ENV_CACHE);
-      for (const [trackId, series] of entries) {
-        dump[trackId] = {
-          p: Array.from(series.p, quantize),
-          r: Array.from(series.r, quantize),
-          filled: series.filled,
-        };
-      }
-      void command("storage:set", { key: "envelopes", value: dump });
       void command("storage:set", {
         key: "prefs",
         value: {
@@ -3696,8 +3700,13 @@
   const isPlayingState = () =>
     state.playback.state === "playing" || state.playback.state === "loading";
 
+  let cachedLoudnessFrameAt = -1;
+  let cachedLoudnessStatsVal = { momentary: null, shortTerm: null, integrated: null, range: null };
   const loudnessStats = () => {
     const now = performance.now();
+    if (cachedLoudnessFrameAt >= 0 && now - cachedLoudnessFrameAt < 12) {
+      return cachedLoudnessStatsVal;
+    }
     const recent = state.rmsHistory.filter((s) => now - s.t < 4000 && s.db > -89.5);
     const currRms = num(state.levels.rmsDb, null);
     const pick = (windowMs) => {
@@ -3735,7 +3744,9 @@
       }
       return Number.isFinite(min) && Number.isFinite(max) ? Math.max(0, max - min) : 6.0;
     })();
-    return { momentary, shortTerm, integrated, range };
+    cachedLoudnessFrameAt = now;
+    cachedLoudnessStatsVal = { momentary, shortTerm, integrated, range };
+    return cachedLoudnessStatsVal;
   };
 
   // ── envelope capture ──────────────────────────────────────────────────────
@@ -3761,6 +3772,7 @@
     return series;
   }
 
+  let lastSynthEnvRevAt = 0;
   function captureEnvelope() {
     const duration = currentDuration();
     const trackId = activeTrackId();
@@ -3774,8 +3786,8 @@
     const hasRealPeak = peak !== null && peak > -89.5;
     if (!hasRealRms && !hasRealPeak && energy <= 0.001 && !hasBandSignal) return;
 
+    const now = performance.now();
     if (hasRealRms) {
-      const now = performance.now();
       state.rmsHistory.push({ t: now, db: rms });
       if (state.rmsHistory.length > 600) state.rmsHistory.splice(0, state.rmsHistory.length - 600);
     }
@@ -3837,24 +3849,26 @@
     if (pv > 0 || rv > 0 || hasBandSignal) {
       series.hasSignal = true;
     }
-    state.envRev += 1;
     if (wasEmpty && pv > 0) {
       series.filled = Math.min(len, series.filled + 1);
     }
-    scheduleSave();
+    if (now - lastSynthEnvRevAt >= 650) {
+      lastSynthEnvRevAt = now;
+      state.envRev += 1;
+    }
   }
 
-  // ── waveform pre-scan ────────────────────────────────────────────────────
-  // The host only exposes live meters, so a full-track envelope is obtained by
-  // stepping the playhead through the track once (silently) and sampling the
-  // real levels at each step. The result lives in the same bucket array the live
-  // capture uses, so playback (and future plays) render the complete waveform
-  // immediately instead of drawing it in as the song advances.
   function envelopeCoverage(series) {
     if (!series) return 0;
+    if (series._covRev === state.envRev && typeof series._covVal === "number") {
+      return series._covVal;
+    }
     let filled = 0;
     for (let i = 0; i < series.p.length; i++) if (series.p[i] > 0) filled += 1;
-    return filled / series.p.length;
+    const cov = filled / series.p.length;
+    series._covRev = state.envRev;
+    series._covVal = cov;
+    return cov;
   }
 
   function updateScanUi() {
@@ -3960,41 +3974,68 @@
 
   function renderNavigator() {
     const entry = canvases.get("nav-canvas");
-    if (!entry) return;
-    const { ctx, w, h } = resizeCanvas(entry);
-    ctx.clearRect(0, 0, w, h);
+    if (!entry || entry.w <= 0 || entry.h <= 0) return;
+    const { canvas, ctx, w, h } = entry;
     const isLight = isLightMode();
-    ctx.fillStyle = isLight ? "#dfe3e8" : "#0b0e12";
-    ctx.fillRect(0, 0, w, h);
     const duration = currentDuration();
     const tid = activeTrackId();
     const series = tid ? state.envelopes.get(tid) : null;
-    if (series && duration > 0 && series.p && series.p.length > 0) {
-      const palette = (WAVE_PALETTES[state.waveColor] || WAVE_PALETTES.blue)[isLight ? "light" : "dark"];
-      const waveFill = palette.nav;
-      const nBuckets = series.p.length;
-      const hasStereo = series.lMax && series.rMax;
-      const laneH = h / 2;
-      const midL = laneH * 0.5;
-      const midR = laneH * 1.5;
-      const maxAmp = Math.max(1, laneH * 0.5 - 1);
-      ctx.fillStyle = waveFill;
-      for (let x = 0; x < w; x++) {
-        const b = clamp(Math.floor(((x + 0.5) / w) * nBuckets), 0, nBuckets - 1);
-        if (hasStereo) {
-          const topL = series.lMax[b] * maxAmp;
-          const botL = series.lMin[b] * maxAmp;
-          const topR = series.rMax[b] * maxAmp;
-          const botR = series.rMin[b] * maxAmp;
-          ctx.fillRect(x, Math.round(midL - topL), 1, Math.max(1, Math.round(topL + botL)));
-          ctx.fillRect(x, Math.round(midR - topR), 1, Math.max(1, Math.round(topR + botR)));
-        } else {
-          const v = Math.max(series.p[b], series.r[b]);
-          const amp = v * (h / 2 - 1);
-          ctx.fillRect(x, Math.round(h / 2 - amp), 1, Math.max(1, Math.round(amp * 2)));
+
+    const layerKey = [
+      tid,
+      duration.toFixed(2),
+      canvas.width,
+      canvas.height,
+      state.envRev,
+      state.themeMode,
+      state.waveColor,
+    ].join("|");
+
+    if (!entry.layer || entry.layerKey !== layerKey) {
+      if (!entry.layer) {
+        entry.layer = document.createElement("canvas");
+        entry.layerCtx = entry.layer.getContext("2d", { alpha: false });
+      }
+      if (entry.layer.width !== canvas.width || entry.layer.height !== canvas.height) {
+        entry.layer.width = canvas.width;
+        entry.layer.height = canvas.height;
+      }
+      const dpr = window.devicePixelRatio || 1;
+      const lctx = entry.layerCtx;
+      lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      lctx.fillStyle = isLight ? "#dfe3e8" : "#0b0e12";
+      lctx.fillRect(0, 0, w, h);
+      if (series && duration > 0 && series.p && series.p.length > 0) {
+        const palette = (WAVE_PALETTES[state.waveColor] || WAVE_PALETTES.blue)[isLight ? "light" : "dark"];
+        const waveFill = palette.nav;
+        const nBuckets = series.p.length;
+        const hasStereo = series.lMax && series.rMax;
+        const laneH = h / 2;
+        const midL = laneH * 0.5;
+        const midR = laneH * 1.5;
+        const maxAmp = Math.max(1, laneH * 0.5 - 1);
+        lctx.fillStyle = waveFill;
+        for (let x = 0; x < w; x++) {
+          const b = clamp(Math.floor(((x + 0.5) / w) * nBuckets), 0, nBuckets - 1);
+          if (hasStereo) {
+            const topL = series.lMax[b] * maxAmp;
+            const botL = series.lMin[b] * maxAmp;
+            const topR = series.rMax[b] * maxAmp;
+            const botR = series.rMin[b] * maxAmp;
+            lctx.fillRect(x, Math.round(midL - topL), 1, Math.max(1, Math.round(topL + botL)));
+            lctx.fillRect(x, Math.round(midR - topR), 1, Math.max(1, Math.round(topR + botR)));
+          } else {
+            const v = Math.max(series.p[b], series.r[b]);
+            const amp = v * (h / 2 - 1);
+            lctx.fillRect(x, Math.round(h / 2 - amp), 1, Math.max(1, Math.round(amp * 2)));
+          }
         }
       }
+      entry.layerKey = layerKey;
     }
+
+    ctx.drawImage(entry.layer, 0, 0, w, h);
+
     // view window
     if (duration > 0) {
       const vr = viewRange();
@@ -4015,40 +4056,64 @@
 
   function renderRuler() {
     const entry = canvases.get("ruler-canvas");
-    if (!entry) return;
-    const { ctx, w, h } = resizeCanvas(entry);
+    if (!entry || entry.w <= 0 || entry.h <= 0) return;
+    const { canvas, ctx, w, h } = entry;
     const isLight = isLightMode();
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = isLight ? "#e6e9ee" : "#1c1f24";
-    ctx.fillRect(0, 0, w, h);
     const vr = viewRange();
     const span = vr.end - vr.start;
-    if (span <= 0) return;
-    const targetTicks = Math.max(4, Math.floor(w / 70));
-    const rawStep = span / targetTicks;
-    const steps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
-    const step = steps.find((s) => s >= rawStep) ?? rawStep;
-    ctx.font = "9px var(--font-mono, monospace)";
-    ctx.textBaseline = "top";
-    const tickStroke = isLight ? "#64748b" : "#3c424c";
-    const tickText = isLight ? "#1e293b" : "#828a95";
-    const bottomStroke = isLight ? "#cbd2dc" : "#2b2f36";
-    for (let t = Math.floor(vr.start / step) * step; t <= vr.end; t += step) {
-      const x = ((t - vr.start) / span) * w;
-      if (x < 0 || x > w) continue;
-      ctx.strokeStyle = tickStroke;
-      ctx.beginPath();
-      ctx.moveTo(x, h * 0.45);
-      ctx.lineTo(x, h);
-      ctx.stroke();
-      ctx.fillStyle = tickText;
-      ctx.fillText(fmtClock(t, false), clamp(x + 3, 0, w - 40), 1);
+    const layerKey = [
+      vr.start.toFixed(3),
+      vr.end.toFixed(3),
+      canvas.width,
+      canvas.height,
+      state.themeMode,
+    ].join("|");
+
+    if (!entry.layer || entry.layerKey !== layerKey) {
+      if (!entry.layer) {
+        entry.layer = document.createElement("canvas");
+        entry.layerCtx = entry.layer.getContext("2d", { alpha: false });
+      }
+      if (entry.layer.width !== canvas.width || entry.layer.height !== canvas.height) {
+        entry.layer.width = canvas.width;
+        entry.layer.height = canvas.height;
+      }
+      const dpr = window.devicePixelRatio || 1;
+      const lctx = entry.layerCtx;
+      lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      lctx.fillStyle = isLight ? "#e6e9ee" : "#1c1f24";
+      lctx.fillRect(0, 0, w, h);
+      if (span > 0) {
+        const targetTicks = Math.max(4, Math.floor(w / 70));
+        const rawStep = span / targetTicks;
+        const steps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+        const step = steps.find((s) => s >= rawStep) ?? rawStep;
+        lctx.font = "9px var(--font-mono, monospace)";
+        lctx.textBaseline = "top";
+        const tickStroke = isLight ? "#64748b" : "#3c424c";
+        const tickText = isLight ? "#1e293b" : "#828a95";
+        const bottomStroke = isLight ? "#cbd2dc" : "#2b2f36";
+        for (let t = Math.floor(vr.start / step) * step; t <= vr.end; t += step) {
+          const x = ((t - vr.start) / span) * w;
+          if (x < 0 || x > w) continue;
+          lctx.strokeStyle = tickStroke;
+          lctx.beginPath();
+          lctx.moveTo(x, h * 0.45);
+          lctx.lineTo(x, h);
+          lctx.stroke();
+          lctx.fillStyle = tickText;
+          lctx.fillText(fmtClock(t, false), clamp(x + 3, 0, w - 40), 1);
+        }
+        lctx.strokeStyle = bottomStroke;
+        lctx.beginPath();
+        lctx.moveTo(0, h - 0.5);
+        lctx.lineTo(w, h - 0.5);
+        lctx.stroke();
+      }
+      entry.layerKey = layerKey;
     }
-    ctx.strokeStyle = bottomStroke;
-    ctx.beginPath();
-    ctx.moveTo(0, h - 0.5);
-    ctx.lineTo(w, h - 0.5);
-    ctx.stroke();
+
+    ctx.drawImage(entry.layer, 0, 0, w, h);
   }
 
   // dBFS → lane position, matching the scale printed beside the waveform
@@ -4191,8 +4256,8 @@
 
   function renderWaveform() {
     const entry = canvases.get("waveform-canvas");
-    if (!entry) return;
-    const { canvas, ctx, w, h } = resizeCanvas(entry);
+    if (!entry || entry.w <= 0 || entry.h <= 0) return;
+    const { canvas, ctx, w, h } = entry;
     const vr = viewRange();
     const duration = currentDuration();
     const tid = activeTrackId();
@@ -4212,8 +4277,7 @@
       state.lang,
     ].join("|");
     const stale = !entry.layer || entry.layerKey !== layerKey;
-    const refreshing = performance.now() - (entry.layerAt ?? 0) > 450;
-    if (stale || refreshing) {
+    if (stale) {
       if (!entry.layer) {
         entry.layer = document.createElement("canvas");
         entry.layerCtx = entry.layer.getContext("2d", { alpha: false });
@@ -4433,8 +4497,8 @@
 
   function renderSpectrogram() {
     const entry = canvases.get("spectrogram-canvas");
-    if (!entry) return;
-    const { canvas, ctx, w, h } = resizeCanvas(entry);
+    if (!entry || entry.w <= 0 || entry.h <= 0) return;
+    const { canvas, ctx, w, h } = entry;
     const vr = viewRange();
     const duration = currentDuration();
     const tid = activeTrackId();
@@ -4493,8 +4557,8 @@
 
   function renderSpectrum() {
     const entry = canvases.get("spectrum-canvas");
-    if (!entry) return;
-    const { ctx, w, h } = resizeCanvas(entry);
+    if (!entry || entry.w <= 0 || entry.h <= 0) return;
+    const { ctx, w, h } = entry;
     const isLight = isLightMode();
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = isLight ? "#edf0f4" : "#0d0f11";
@@ -4597,8 +4661,8 @@
   const RADAR_TURN_MS = 2600;
   function renderRadar() {
     const entry = canvases.get("radar-canvas");
-    if (!entry) return;
-    const { ctx, w, h } = resizeCanvas(entry);
+    if (!entry || entry.w <= 0 || entry.h <= 0) return;
+    const { ctx, w, h } = entry;
     const isLight = isLightMode();
     const cxCss = w / 2;
     const cyCss = h / 2;
@@ -4718,8 +4782,8 @@
 
   function renderSoundField() {
     const entry = canvases.get("goniometer-canvas");
-    if (!entry) return;
-    const { ctx, w, h } = resizeCanvas(entry);
+    if (!entry || entry.w <= 0 || entry.h <= 0) return;
+    const { ctx, w, h } = entry;
     const isLight = isLightMode();
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = isLight ? "#edf1f7" : "#0b0f14";
@@ -5832,7 +5896,7 @@
     img.onerror = () => {
       const retryCount = (img._retryCount || 0) + 1;
       img._retryCount = retryCount;
-      if (retryCount <= 2 && (url.startsWith("http") || url.startsWith("furinaplayer-cover://") || url.startsWith("furinaplayer-image://"))) {
+      if (retryCount <= 2 && (url.startsWith("http") || url.startsWith("furinaplayer-cover://") || url.startsWith("furinaplayer-image://") || url.startsWith("furina-theme://"))) {
         const timer = setTimeout(() => {
           coverRetryTimers.delete(id);
           if (img.getAttribute("src") === url || !img.hidden) {
@@ -6117,18 +6181,37 @@
     }
   }
 
-  // ── animation loop (honours the host frame budget) ───────────────────────
+  // ── animation loop (honours the host frame budget & pauses when idle) ───
   let rafId = null;
   let lastHeavyAt = 0;
   let heavyCost = 0;
+  let visualDirty = true;
+  let idleSettleFrames = 0;
+  function wakeAnimationLoop() {
+    visualDirty = true;
+    idleSettleFrames = 24;
+    if (rafId === null && !document.hidden) {
+      rafId = window.requestAnimationFrame(frame);
+    }
+  }
   function frame(now) {
+    const playing = isPlayingState();
+    const shouldContinue = playing || state.seeking || visualDirty || idleSettleFrames > 0;
+    if (!shouldContinue) {
+      rafId = null;
+      return;
+    }
     rafId = window.requestAnimationFrame(frame);
+    if (!playing && !state.seeking) {
+      if (idleSettleFrames > 0) idleSettleFrames -= 1;
+      visualDirty = false;
+    }
     // Everything that animates (playhead, island, meters, radar sweep) runs on
     // every animation frame, i.e. locked to the display refresh rate. Only the
     // expensive analyser panes are paced by the host frame budget plus a measured
     // cost guard, which keeps 60/120/144 Hz displays smooth instead of janky.
     try {
-      captureEnvelope();
+      if (playing) captureEnvelope();
       updateTimeline();
       updateLyricHighlight();
       applyLevels();
@@ -6143,7 +6226,7 @@
 
     const hostBudget = num(state.motion.frameIntervalMs, null);
     const minGap = Math.max(hostBudget && hostBudget > 20 ? hostBudget : 0, heavyCost > 8 ? 33 : 0);
-    if (now - lastHeavyAt >= minGap) {
+    if (now - lastHeavyAt >= minGap || !playing) {
       const heavyStart = performance.now();
       try {
         renderSpectrogram();
@@ -6183,6 +6266,7 @@
       state.clock.smoothPositionSeconds = target;
       state.clock.localSampledAtMs = performance.now();
     }
+    wakeAnimationLoop();
     void command("seek", { positionSeconds: target });
   }
 
@@ -6287,6 +6371,7 @@
     el("btn-zoom-out")?.addEventListener("click", () => zoomBy(1.6));
     el("btn-zoom-fit")?.addEventListener("click", () => {
       state.view.zoomed = false;
+      wakeAnimationLoop();
     });
 
     // Bottom seek bar: drag to scrub, release to seek.
@@ -6571,6 +6656,7 @@
     state.view.start = start;
     state.view.end = end;
     state.view.zoomed = true;
+    wakeAnimationLoop();
   }
 
   // ── message handling ─────────────────────────────────────────────────────
@@ -6581,6 +6667,7 @@
       try { msg = JSON.parse(msg); } catch (_) {}
     }
     if (!msg) return;
+    wakeAnimationLoop();
 
     if (msg.type === "furinaplayer:audition:coverData" && msg.coverDataUrl) {
       const msgTid = normTrackId(msg.trackId);
@@ -6698,10 +6785,12 @@
             specEntry.layer = null;
             specEntry.layerKey = null;
           }
-          renderWaveform();
-          renderSpectrogram();
-          renderNavigator();
-          updateScanUi();
+          const navEntry = canvases.get("nav-canvas");
+          if (navEntry) {
+            navEntry.layer = null;
+            navEntry.layerKey = null;
+          }
+          wakeAnimationLoop();
         }
       }
       return;

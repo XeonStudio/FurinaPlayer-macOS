@@ -130,7 +130,13 @@ final class NowPlayingThemeSchemeHandler: NSObject, WKURLSchemeHandler {
         case "js": mime = "application/javascript; charset=utf-8"
         case "png": mime = "image/png"
         case "jpg", "jpeg": mime = "image/jpeg"
+        case "webp": mime = "image/webp"
+        case "gif": mime = "image/gif"
         case "svg": mime = "image/svg+xml"
+        case "woff2": mime = "font/woff2"
+        case "woff": mime = "font/woff"
+        case "ttf": mime = "font/ttf"
+        case "otf": mime = "font/otf"
         case "json": mime = "application/json; charset=utf-8"
         default: mime = "application/octet-stream"
         }
@@ -298,14 +304,31 @@ struct NowPlayingWebHostView: NSViewRepresentable {
         let bridgeScript = """
         (function() {
           const listeners = [];
+          let isDispatchingFromHost = false;
+          const origPostMessage = window.postMessage.bind(window);
+          function forwardToNative(msg) {
+            try {
+              const str = (typeof msg === 'string') ? msg : JSON.stringify(msg);
+              window.webkit.messageHandlers.furinaHost.postMessage(str);
+            } catch (e) {}
+          }
+          window.postMessage = function(msg, targetOrigin, transfer) {
+            if (!isDispatchingFromHost && msg && typeof msg === 'object' && typeof msg.type === 'string' &&
+                msg.type.indexOf('furinaplayer:stage-ui:') !== 0 &&
+                (msg.type.indexOf('echo:') === 0 ||
+                 msg.type.indexOf('furinaplayer:workshop-ui:') === 0 ||
+                 msg.type.indexOf('furinaplayer:powerpoint:') === 0 ||
+                 msg.type.indexOf('furinaplayer:audition:') === 0 ||
+                 msg.type.indexOf('furinaplayer:vst3:') === 0 ||
+                 msg.type.indexOf('furina:') === 0)) {
+              forwardToNative(msg);
+              return;
+            }
+            return origPostMessage(msg, targetOrigin, transfer);
+          };
           window.chrome = window.chrome || {};
           window.chrome.webview = {
-            postMessage: function(msg) {
-              try {
-                const str = (typeof msg === 'string') ? msg : JSON.stringify(msg);
-                window.webkit.messageHandlers.furinaHost.postMessage(str);
-              } catch (e) {}
-            },
+            postMessage: forwardToNative,
             addEventListener: function(type, fn) {
               if (type === 'message' && typeof fn === 'function' && listeners.indexOf(fn) === -1) {
                 listeners.push(fn);
@@ -320,6 +343,12 @@ struct NowPlayingWebHostView: NSViewRepresentable {
             const ev = { data: obj, source: window };
             for (let i = 0; i < listeners.length; i++) {
               try { listeners[i](ev); } catch (e) {}
+            }
+            isDispatchingFromHost = true;
+            try {
+              window.dispatchEvent(new MessageEvent('message', { data: obj, source: window }));
+            } catch (e) {} finally {
+              isDispatchingFromHost = false;
             }
           };
         })();
@@ -370,6 +399,13 @@ struct NowPlayingWebHostView: NSViewRepresentable {
             return dir.appendingPathComponent("ppt_preset.json")
         }()
 
+        private static let pptLyricsFontFileURL: URL? = {
+            guard let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+            let dir = appSup.appendingPathComponent("FurinaPlayer", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir.appendingPathComponent("ppt_lyrics_font.json")
+        }()
+
         init(vm: PlayerViewModel) {
             self.vm = vm
             super.init()
@@ -404,7 +440,7 @@ struct NowPlayingWebHostView: NSViewRepresentable {
             sentPausedTelemetryForTrackId = nil
             lastPptTelemetryAt = 0
             let urlStr = (mode == .pptSlide)
-                ? "\(NowPlayingThemeSchemeHandler.scheme)://powerpoint/index.html?v=2.0.0"
+                ? "\(NowPlayingThemeSchemeHandler.scheme)://powerpoint/index.html?v=4.0.0"
                 : "\(NowPlayingThemeSchemeHandler.scheme)://audition/index.html?v=2.0.0"
             if let url = URL(string: urlStr) {
                 webView.load(URLRequest(url: url))
@@ -519,7 +555,10 @@ struct NowPlayingWebHostView: NSViewRepresentable {
             guard let raw = message.body as? String,
                   let data = raw.data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-            let type = json["type"] as? String ?? ""
+            let rawType = json["type"] as? String ?? ""
+            let type = rawType.hasPrefix("echo:")
+                ? "furinaplayer:" + String(rawType.dropFirst(5))
+                : rawType
 
             switch type {
             case "furinaplayer:workshop-ui:ready":
@@ -528,6 +567,9 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                 sendFullState()
                 sendPptPreset()
                 sendSystemFonts()
+
+            case "furinaplayer:workshop-ui:ping":
+                postToWeb(["type": "furinaplayer:workshop-ui:pong", "protocolVersion": 1])
 
             case "furinaplayer:audition:getQueue", "furinaplayer:powerpoint:getQueue":
                 sendQueue(force: true)
@@ -554,6 +596,35 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                    let data = try? JSONSerialization.data(withJSONObject: preset, options: []) {
                     try? data.write(to: url)
                 }
+
+            case "furinaplayer:powerpoint:saveLyricsFont":
+                if let fontSettings = json["settings"] ?? json["fontSettings"],
+                   let url = Self.pptLyricsFontFileURL,
+                   let data = try? JSONSerialization.data(withJSONObject: fontSettings, options: []) {
+                    try? data.write(to: url)
+                }
+
+            case "furinaplayer:powerpoint:toggleFullscreen":
+                if let wantFull = json["fullscreen"] as? Bool, let win = webView?.window {
+                    let isFull = win.styleMask.contains(.fullScreen)
+                    if wantFull != isFull {
+                        win.toggleFullScreen(nil)
+                    }
+                }
+
+            case "furinaplayer:powerpoint:getPlaylistItems":
+                let plId = json["playlistId"] as? String ?? ""
+                let tracks = vm.tracks.filter { $0.album == plId }.map(serializeTrackDict)
+                postToWeb(["type": "furinaplayer:powerpoint:playlistItems", "playlistId": plId, "items": tracks])
+
+            case "furinaplayer:powerpoint:importPlaylist":
+                let plId = json["playlistId"] as? String ?? ""
+                let mode = json["mode"] as? String ?? "replace"
+                let items = vm.tracks.filter { $0.album == plId }
+                if !items.isEmpty {
+                    vm.importStreamingPlaylistToQueue(items, replaceQueue: mode == "replace", playFirst: mode == "replace")
+                }
+                postToWeb(["type": "furinaplayer:powerpoint:importTracksResult", "ok": !items.isEmpty, "count": items.count])
 
             case "furinaplayer:powerpoint:getSystemFonts":
                 sendSystemFonts()
@@ -744,6 +815,15 @@ struct NowPlayingWebHostView: NSViewRepresentable {
             }
         }
 
+        private func syncPptLanguage(_ lang: String) {
+            guard currentMode == .pptSlide, let webView = webView else { return }
+            let pptLang = lang.lowercased().hasPrefix("en") ? "en" : "zh-CN"
+            let js = "window.__pptSetLanguage && window.__pptSetLanguage('\(pptLang)', false);"
+            DispatchQueue.main.async {
+                webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+
         private func sendLanguageUpdate(_ lang: String) {
             postToWeb([
                 "protocolVersion": 1,
@@ -756,6 +836,7 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                     "language": lang
                 ]
             ])
+            syncPptLanguage(lang)
             if vm.currentTrack == nil && vm.tracks.isEmpty {
                 sendFullState()
             }
@@ -778,6 +859,7 @@ struct NowPlayingWebHostView: NSViewRepresentable {
                     "language": lang
                 ]
             ])
+            syncPptLanguage(lang)
 
             if !coverUrl.isEmpty {
                 if currentMode == .pptSlide {

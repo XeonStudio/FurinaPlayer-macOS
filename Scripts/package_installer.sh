@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION_TAG="v1.12.00.001.1215"
+VERSION_TAG="v1.15.01.000.1223"
 APP_NAME="FurinaPlayer.app"
 BUILD_DIR="$ROOT_DIR/build"
 APP_PATH="$BUILD_DIR/$APP_NAME"
@@ -41,7 +41,7 @@ pkgbuild \
     --component "$APP_PATH" \
     --install-location "/Applications" \
     --identifier "com.xeonstudio.furinaplayer.macos" \
-    --version "1.12.00.001" \
+    --version "1.15.01.000" \
     "$PKG_PATH"
 
 hdiutil verify "$DMG_PATH"

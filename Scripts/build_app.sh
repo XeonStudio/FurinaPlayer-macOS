@@ -6,8 +6,8 @@ cd "$ROOT_DIR"
 
 CONFIG="${1:-release}"
 ARCH_FLAGS=(--arch x86_64 --arch arm64)
-SHORT_VER="1.12.00.001"
-BUILD_NUM="1215"
+SHORT_VER="1.15.01.000"
+BUILD_NUM="1223"
 
 echo "Building Universal Binary ($CONFIG, x86_64 + arm64, macOS 12.0+)..."
 swift build -c "$CONFIG" "${ARCH_FLAGS[@]}"

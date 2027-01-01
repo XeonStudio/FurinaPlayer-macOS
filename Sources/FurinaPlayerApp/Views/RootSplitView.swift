@@ -280,7 +280,7 @@ struct RootSplitView: View {
     }
 
     private var sidebarView: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             Spacer().frame(height: 22)
 
             // Brand header matching ECHO top-left
@@ -310,21 +310,21 @@ struct RootSplitView: View {
             .padding(.bottom, 6)
 
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 5) {
                     sidebarButton(tab: .home, icon: "house.fill", title: Loc.t("主页", "Home"))
                     sidebarButton(tab: .library, icon: "music.note", title: Loc.t("歌曲", "Songs"))
                     sidebarButton(tab: .albums, icon: "opticaldisc", title: Loc.t("专辑", "Albums"))
                     sidebarButton(tab: .artists, icon: "person.2", title: Loc.t("艺术家", "Artists"))
                     sidebarButton(tab: .folders, icon: "folder", title: Loc.t("文件夹", "Folders"))
 
-                    Divider().background(vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.08)).padding(.vertical, 4).padding(.horizontal, 12)
+                    Divider().background(vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.08)).padding(.vertical, 6).padding(.horizontal, 12)
 
                     sidebarButton(tab: .streaming, icon: "globe", title: Loc.t("在线流媒体", "Streaming"))
                     sidebarButton(tab: .dsp, icon: "slider.horizontal.3", title: Loc.t("声音增益与处理", "Sound Gain & DSP"))
                     sidebarButton(tab: .editor, icon: "waveform", title: Loc.t("音频编辑器", "Audio Editor"))
                     sidebarButton(tab: .converter, icon: "wrench.and.screwdriver", title: Loc.t("工具箱", "Toolbox"))
 
-                    Divider().background(vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.08)).padding(.vertical, 4).padding(.horizontal, 12)
+                    Divider().background(vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.08)).padding(.vertical, 6).padding(.horizontal, 12)
 
                     sidebarButton(tab: .queue, icon: "list.bullet", title: Loc.t("队列", "Queue"))
                     sidebarButton(tab: .history, icon: "clock", title: Loc.t("历史", "History"))
@@ -333,7 +333,7 @@ struct RootSplitView: View {
             }
             .transparentScrollBackground()
 
-            Divider().background(vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.08)).padding(.horizontal, 12)
+            Divider().background(vm.isLightAppearance ? Color.black.opacity(0.08) : Color.white.opacity(0.08)).padding(.vertical, 4).padding(.horizontal, 12)
 
             sidebarButton(tab: .favorites, icon: "heart", title: Loc.t("我喜欢", "Favorites"))
             sidebarButton(tab: .settings, icon: "gearshape", title: Loc.t("设置", "Settings"))
@@ -362,17 +362,18 @@ struct RootSplitView: View {
                 vm.selectedTab = tab
             }
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 18)
+                    .font(.system(size: 14.5, weight: .medium))
+                    .frame(width: 20)
                 Text(title)
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                    .tracking(0.35)
                 Spacer()
             }
-            .foregroundColor(selected ? (vm.isLightAppearance ? .accentColor : .white) : .primary.opacity(0.82))
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5.5)
+            .foregroundColor(selected ? (vm.isLightAppearance ? .accentColor : .white) : .primary.opacity(0.84))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8)

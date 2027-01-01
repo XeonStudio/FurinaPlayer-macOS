@@ -64,20 +64,7 @@
     currentLang: 'zh-CN'
   };
 
-  const MAX_QUEUE_COVER_CACHE = 60;
   const queueCoverCache = new Map();
-  function setQueueCoverCache(key, val) {
-    if (!key || !val) return;
-    if (queueCoverCache.has(key)) {
-      queueCoverCache.delete(key);
-    }
-    queueCoverCache.set(key, val);
-    while (queueCoverCache.size > MAX_QUEUE_COVER_CACHE) {
-      const oldest = queueCoverCache.keys().next().value;
-      if (oldest === undefined) break;
-      queueCoverCache.delete(oldest);
-    }
-  }
 
   // --- DOM Elements Cache ---
   const $ = (id) => document.getElementById(id);
@@ -282,6 +269,7 @@
     slideLayoutVinyl: $('slide-layout-vinyl'),
     slideLayoutNetease: $('slide-layout-netease'),
     slideLayoutAppleMusic: $('slide-layout-applemusic'),
+    slideLayoutFurinaPlayer: $('slide-layout-furinaplayer'),
     amFluidMeshBg: $('am-fluid-mesh-bg'),
     furinaPlayerBgCanvas: $('furinaplayer-bg-canvas'),
     btnLayoutPptVinyl: $('btn-layout-ppt-vinyl'),
@@ -1063,7 +1051,7 @@
         els.notesInput.value = state.currentTrack ? `${state.currentTrack.title || ''} - ${state.currentTrack.artist || ''} (${state.currentTrack.album || ''})` : ph;
       }
     }
-    if (typeof renderStyleGalleryIfOpen === 'function') renderStyleGalleryIfOpen();
+    if (typeof renderStyleGallery === 'function') renderStyleGallery();
     if (typeof updateFurinaPlayerPresetBadge === 'function') updateFurinaPlayerPresetBadge();
 
     // Update Ribbon Tab names
@@ -1234,23 +1222,10 @@
         els.slideBgCover.style.filter = 'none';
         els.slideBgCover.style.transform = 'none';
         els.slideBgCover.style.opacity = '1';
-        if (state.currentRawCoverUrl) {
-          const rawBg = `url("${state.currentRawCoverUrl}")`;
-          if (els.slideBgCover.style.backgroundImage !== rawBg) {
-            els.slideBgCover.style.backgroundImage = rawBg;
-          }
-        }
       } else {
         els.slideBgCover.style.filter = '';
         els.slideBgCover.style.transform = '';
         els.slideBgCover.style.opacity = '';
-        const bgSrc = state.currentBlurredCoverUrl || state.currentRawCoverUrl;
-        if (bgSrc) {
-          const blurBg = `url("${bgSrc}")`;
-          if (els.slideBgCover.style.backgroundImage !== blurBg) {
-            els.slideBgCover.style.backgroundImage = blurBg;
-          }
-        }
       }
     }
     if (save) savePresetSettings();
@@ -1454,7 +1429,7 @@
 
     // Switch class on pptSlide
     if (els.pptSlide) {
-      els.pptSlide.classList.remove('layout-ppt-vinyl', 'layout-netease', 'layout-applemusic');
+      els.pptSlide.classList.remove('layout-ppt-vinyl', 'layout-netease', 'layout-applemusic', 'layout-furinaplayer');
       els.pptSlide.classList.add(`layout-${layoutName}`);
     }
 
@@ -1462,6 +1437,8 @@
     if (els.slideLayoutVinyl) els.slideLayoutVinyl.hidden = (layoutName !== 'ppt-vinyl');
     if (els.slideLayoutNetease) els.slideLayoutNetease.hidden = (layoutName !== 'netease');
     if (els.slideLayoutAppleMusic) els.slideLayoutAppleMusic.hidden = (layoutName !== 'applemusic');
+    if (els.slideLayoutFurinaPlayer) els.slideLayoutFurinaPlayer.hidden = true;
+    if (window.FurinaPlayerLyricsStage) window.FurinaPlayerLyricsStage.unmount();
 
     // Update active state on ribbon cards
     if (els.btnLayoutPptVinyl) els.btnLayoutPptVinyl.classList.toggle('active', layoutName === 'ppt-vinyl');
@@ -1493,34 +1470,13 @@
   }
 
   // =========================================================================
-  // FurinaPlayer Lyrics UI Styles (22) & Lyrics Background Modes (30) Native Port
+  // FurinaPlayer Lyrics UI Styles (3 Preserved Base + 25 1-to-1 FurinaPlayer Styles)
   // =========================================================================
   const FURINAPLAYER_PAGE_STYLES = [
     { id: 'none:ppt-vinyl', baseLayout: 'ppt-vinyl', furinaPlayerId: 'none', zh: '经典黑胶', tw: '經典黑膠', en: 'Classic Vinyl', bg: 'linear-gradient(135deg,#2b2523,#151211)', ink: '#f8fafc', swatches: ['#c43e1c','#d4af37','#2b2523','#e05330','#f8fafc','#7c8594'] },
     { id: 'none:netease', baseLayout: 'netease', furinaPlayerId: 'none', zh: '网易云样式', tw: '網易雲樣式', en: 'NetEase Style', bg: 'linear-gradient(135deg,#2a1418,#140c10)', ink: '#ffffff', swatches: ['#ec4141','#ff7676','#2a1418','#ffffff','#9ca3af','#4b5563'] },
     { id: 'none:applemusic', baseLayout: 'applemusic', furinaPlayerId: 'none', zh: 'Apple Music', tw: 'Apple Music', en: 'Apple Music', bg: 'linear-gradient(135deg,#2c1e4a,#5a224d)', ink: '#ffffff', swatches: ['#fa243c','#8a4fff','#2c1e4a','#ffffff','#d8b4fe','#38bdf8'] },
-    { id: 'default', baseLayout: 'netease', furinaPlayerId: 'default', zh: '简约', tw: '簡約', en: 'Minimal', bg: 'linear-gradient(135deg,#1e293b,#0f172a)', ink: '#f8fafc', swatches: ['#8ab4ff','#3b82f6','#1e293b','#f8fafc','#94a3b8','#334155'] },
-    { id: 'luminous', baseLayout: 'applemusic', furinaPlayerId: 'luminous', zh: '浮光', tw: '浮光', en: 'Gleam', bg: 'linear-gradient(120deg,#0b1120,#1e294a)', ink: '#f7f8ff', swatches: ['#a2c2ff','#60a5fa','#0b1120','#f7f8ff','#c7d2fe','#1e294a'] },
-    { id: 'afterglow', baseLayout: 'netease', furinaPlayerId: 'afterglow', zh: '余音', tw: '餘音', en: 'Afterglow Words', bg: 'linear-gradient(135deg,#181a20,#0e1014)', ink: '#ffffff', swatches: ['#ffffff','#d1d5db','#0e1014','#6b7280','#374151','#111827'] },
-    { id: 'afterglowCover', baseLayout: 'netease', furinaPlayerId: 'afterglowCover', zh: '余晖', tw: '餘暉', en: 'Afterlight', bg: 'linear-gradient(135deg,#4f3222,#1b1716)', ink: '#f9f5ed', swatches: ['#f1c28f','#d97706','#4f3222','#f9f5ed','#a87654','#1b1716'] },
-    { id: 'seamlessCover', baseLayout: 'netease', furinaPlayerId: 'seamlessCover', zh: '融景', tw: '融景', en: 'Seamless', bg: 'linear-gradient(135deg,#2c2420,#171311)', ink: '#f8f5f0', swatches: ['#e7c8a9','#a78b71','#2c2420','#f8f5f0','#78716c','#171311'] },
-    { id: 'editorial', baseLayout: 'netease', furinaPlayerId: 'editorial', zh: '纸笺', tw: '紙箋', en: 'Folio', bg: 'linear-gradient(135deg,#faf9f7,#efede8)', ink: '#122039', swatches: ['#4046f2','#122039','#faf9f7','#f4f2ef','#64748b','#cbd5e1'] },
-    { id: 'folded', baseLayout: 'applemusic', furinaPlayerId: 'folded', zh: '折光', tw: '折光', en: 'Prism', bg: 'linear-gradient(135deg,#072233,#1b1033)', ink: '#f1f5f7', swatches: ['#45d8ee','#a174e5','#020912','#f1f5f7','#0e7490','#581c87'] },
-    { id: 'roseVinyl', baseLayout: 'ppt-vinyl', furinaPlayerId: 'roseVinyl', zh: '留声', tw: '留聲', en: 'Resonance', bg: 'linear-gradient(135deg,#3b1d2b,#171116)', ink: '#f8f0f4', swatches: ['#f5b3cf','#be185d','#3b1d2b','#f8f0f4','#9d174d','#171116'] },
-    { id: 'cinemaStage', baseLayout: 'applemusic', furinaPlayerId: 'cinemaStage', zh: '映幕', tw: '映幕', en: 'Cinema', bg: 'linear-gradient(135deg,#0d1520,#020407)', ink: '#f8fafc', swatches: ['#fff4cb','#38bdf8','#020407','#f8fafc','#64748b','#1e293b'] },
-    { id: 'panorama', baseLayout: 'netease', furinaPlayerId: 'panorama', zh: '画幅', tw: '畫幅', en: 'Panorama', bg: 'linear-gradient(180deg,#182736,#101a26)', ink: '#f4f6fa', swatches: ['#b4cfe5','#60a5fa','#182736','#f4f6fa','#475569','#101a26'] },
-    { id: 'kineticPoster', baseLayout: 'netease', furinaPlayerId: 'kineticPoster', zh: '跃字', tw: '躍字', en: 'Kinetic', bg: 'linear-gradient(135deg,#0b1c33,#07111f)', ink: '#ffd0c7', swatches: ['#ff776d','#ffd0c7','#07111f','#38bdf8','#1e3a8a','#0f172a'] },
-    { id: 'coverStage', baseLayout: 'applemusic', furinaPlayerId: 'coverStage', zh: '画境', tw: '畫境', en: 'Canvas', bg: 'linear-gradient(180deg,#383a42,#121418)', ink: '#f8f8f8', swatches: ['#e5e7eb','#9ca3af','#383a42','#f8f8f8','#4b5563','#121418'] },
-    { id: 'coverOnly', baseLayout: 'netease', furinaPlayerId: 'coverOnly', zh: '纯封面', tw: '純封面', en: 'Cover Only', bg: 'linear-gradient(135deg,#252836,#12141c)', ink: '#f8fafc', swatches: ['#38bdf8','#818cf8','#252836','#f8fafc','#64748b','#12141c'] },
-    { id: 'cutBoard', baseLayout: 'netease', furinaPlayerId: 'cutBoard', zh: '切影', tw: '切影', en: 'Mosaic', bg: 'linear-gradient(135deg,#18202c,#080c11)', ink: '#f4efe6', swatches: ['#ff705e','#f4efe6','#080c11','#94a3b8','#334155','#1e293b'] },
-    { id: 'curtain', baseLayout: 'netease', furinaPlayerId: 'curtain', zh: '垂帘', tw: '垂簾', en: 'Curtain', bg: 'linear-gradient(90deg,#101218,#191c24)', ink: '#f2ede4', swatches: ['#e2c799','#f2ede4','#101218','#9ca3af','#374151','#191c24'] },
-    { id: 'kineticChars', baseLayout: 'applemusic', furinaPlayerId: 'kineticChars', zh: '跃动', tw: '躍動', en: 'Kinetic Type', bg: 'linear-gradient(135deg,#111827,#0b0e14)', ink: '#e9eef8', swatches: ['#7dd3fc','#38bdf8','#0b0e14','#e9eef8','#64748b','#1e293b'] },
-    { id: 'jizura', baseLayout: 'netease', furinaPlayerId: 'jizura', zh: 'Afterglow', tw: 'Afterglow', en: 'Afterglow', bg: 'linear-gradient(135deg,#242c3d,#131722)', ink: '#f8fafc', swatches: ['#a5b4fc','#e2e8f0','#242c3d','#f8fafc','#64748b','#131722'] },
-    { id: 'blossom', baseLayout: 'applemusic', furinaPlayerId: 'blossom', zh: '繁花', tw: '繁花', en: 'Blossom', bg: 'linear-gradient(135deg,#3d1d33,#1b111a)', ink: '#fff3f8', swatches: ['#ffb7d5','#f472b6','#3d1d33','#fff3f8','#be185d','#1b111a'] },
-    { id: 'cassette', baseLayout: 'ppt-vinyl', furinaPlayerId: 'cassette', zh: '磁带', tw: '磁帶', en: 'Cassette', bg: 'linear-gradient(135deg,#2b241d,#14110e)', ink: '#fef3c7', swatches: ['#fbbf24','#f59e0b','#2b241d','#fef3c7','#78716c','#14110e'] },
-    { id: 'disc', baseLayout: 'ppt-vinyl', furinaPlayerId: 'disc', zh: '光碟', tw: '光碟', en: 'Disc', bg: 'linear-gradient(135deg,#2a303c,#11141a)', ink: '#f8fafc', swatches: ['#e2e8f0','#94a3b8','#2a303c','#f8fafc','#475569','#11141a'] },
-    { id: 'haloOrbit', baseLayout: 'ppt-vinyl', furinaPlayerId: 'haloOrbit', zh: '光环轨道', tw: '光環軌道', en: 'Halo Orbit', bg: 'linear-gradient(135deg,#10253f,#091220)', ink: '#e0f2fe', swatches: ['#6cc2ff','#38bdf8','#10253f','#e0f2fe','#0284c7','#091220'] },
-    { id: 'haloWheel', baseLayout: 'ppt-vinyl', furinaPlayerId: 'haloWheel', zh: '光环转盘', tw: '光環轉盤', en: 'Halo Wheel', bg: 'linear-gradient(135deg,#1e1b4b,#0c0a24)', ink: '#e0e7ff', swatches: ['#818cf8','#a5b4fc','#1e1b4b','#e0e7ff','#4f46e5','#0c0a24'] }
+    ...(window.FurinaPlayerLyricsStage ? window.FurinaPlayerLyricsStage.STYLES : [])
   ];
 
   const FURINAPLAYER_BG_MODES = [
@@ -1569,7 +1525,11 @@
     if (!els.lblActiveFurinaPlayerPreset) return;
     const styleKey = state.settings.furinaPlayerPageStyle || 'none';
     const bgKey = state.settings.furinaPlayerBgMode || 'default';
-    const styleObj = FURINAPLAYER_PAGE_STYLES.find(s => s.furinaPlayerId === styleKey || s.id === `${styleKey}:${state.settings.slideLayout}`);
+    const styleObj = FURINAPLAYER_PAGE_STYLES.find(s =>
+      styleKey === 'none'
+        ? s.id === `none:${state.settings.slideLayout || 'ppt-vinyl'}`
+        : s.furinaPlayerId === styleKey
+    );
     const bgObj = FURINAPLAYER_BG_MODES.find(b => b.id === bgKey);
     const sLabel = styleObj ? getLocalizedPresetName(styleObj) : 'FurinaPlayer';
     const bLabel = bgObj && bgObj.id !== 'default' ? ` · ${getLocalizedPresetName(bgObj)}` : '';
@@ -1578,16 +1538,26 @@
 
   function setFurinaPlayerPageStyle(styleId, notify = true, save = true) {
     if (!styleId) styleId = 'none';
+    if (window.FurinaPlayerLyricsStage && !String(styleId).startsWith('none')) {
+      styleId = window.FurinaPlayerLyricsStage.normalizeStyleId(styleId);
+    }
     let item = FURINAPLAYER_PAGE_STYLES.find(s => s.id === styleId || s.furinaPlayerId === styleId);
-    if (styleId.startsWith('none:')) {
-      const targetLayout = styleId.split(':')[1] || 'ppt-vinyl';
+    if (styleId === 'none' || String(styleId).startsWith('none:')) {
+      const targetLayout = String(styleId).startsWith('none:')
+        ? (styleId.split(':')[1] || 'ppt-vinyl')
+        : (state.settings.slideLayout || 'ppt-vinyl');
       state.settings.furinaPlayerPageStyle = 'none';
-      if (els.pptSlide) els.pptSlide.removeAttribute('data-furinaplayer-style');
+      if (els.pptSlide) {
+        els.pptSlide.removeAttribute('data-furinaplayer-style');
+        els.pptSlide.classList.remove('layout-furinaplayer');
+      }
+      if (els.slideLayoutFurinaPlayer) els.slideLayoutFurinaPlayer.hidden = true;
+      if (window.FurinaPlayerLyricsStage) window.FurinaPlayerLyricsStage.unmount();
       if (save) {
         safeStorageSet('ppt_furinaplayer_page_style', 'none');
       }
-      setSlideLayout(targetLayout, notify, save);
-      renderStyleGalleryIfOpen();
+      setSlideLayout(targetLayout, notify && String(styleId).startsWith('none:'), save && String(styleId).startsWith('none:'));
+      renderStyleGallery();
       updateFurinaPlayerPresetBadge();
       return;
     }
@@ -1595,12 +1565,37 @@
     const furinaPlayerVal = item ? item.furinaPlayerId : styleId;
     state.settings.furinaPlayerPageStyle = furinaPlayerVal;
     if (els.pptSlide) {
-      if (furinaPlayerVal === 'none') els.pptSlide.removeAttribute('data-furinaplayer-style');
-      else els.pptSlide.setAttribute('data-furinaplayer-style', furinaPlayerVal);
+      els.pptSlide.classList.remove('layout-ppt-vinyl', 'layout-netease', 'layout-applemusic');
+      els.pptSlide.classList.add('layout-furinaplayer');
+      els.pptSlide.setAttribute('data-furinaplayer-style', furinaPlayerVal);
     }
-    if (item && item.baseLayout && state.settings.slideLayout !== item.baseLayout && furinaPlayerVal !== 'none') {
-      setSlideLayout(item.baseLayout, false, false);
+    if (els.slideLayoutVinyl) els.slideLayoutVinyl.hidden = true;
+    if (els.slideLayoutNetease) els.slideLayoutNetease.hidden = true;
+    if (els.slideLayoutAppleMusic) els.slideLayoutAppleMusic.hidden = true;
+    if (els.btnLayoutPptVinyl) els.btnLayoutPptVinyl.classList.remove('active');
+    if (els.btnLayoutNetease) els.btnLayoutNetease.classList.remove('active');
+    if (els.btnLayoutAppleMusic) els.btnLayoutAppleMusic.classList.remove('active');
+
+    if (els.slideLayoutFurinaPlayer) {
+      els.slideLayoutFurinaPlayer.hidden = false;
+      if (window.FurinaPlayerLyricsStage) {
+        window.FurinaPlayerLyricsStage.setTrack(state.currentTrack, state.currentCoverUrl, state.extractedPalette);
+        window.FurinaPlayerLyricsStage.setLyrics(state.lyrics);
+        window.FurinaPlayerLyricsStage.setPlayback(state.playback);
+        window.FurinaPlayerLyricsStage.setAudioLevel(state.audio.peakDb, state.audio.rmsDb);
+        window.FurinaPlayerLyricsStage.mount(els.slideLayoutFurinaPlayer, furinaPlayerVal, {
+          onSeek: (targetSec) => {
+            sendHostCommand('seek', { positionSeconds: targetSec });
+            sendModBridge('furinaplayer:powerpoint:command', { action: 'seek', positionSeconds: targetSec });
+          },
+          onTogglePlay: () => {
+            sendHostCommand('playPause');
+            sendModBridge('furinaplayer:powerpoint:command', { action: 'playPause' });
+          }
+        });
+      }
     }
+
     if (save) {
       safeStorageSet('ppt_furinaplayer_page_style', furinaPlayerVal);
       savePresetSettings();
@@ -1608,7 +1603,7 @@
     if (notify && item) {
       showToast(`${getLocalizedPresetName(item)}`);
     }
-    renderStyleGalleryIfOpen();
+    renderStyleGallery();
     updateFurinaPlayerPresetBadge();
   }
 
@@ -1619,65 +1614,10 @@
     let mode = 'default';
     let particles = [];
     let gridState = null;
-    let cachedW = 0;
-    let cachedH = 0;
-    let bgResizeObserver = null;
-    let gradientCacheKey = '';
-    let cachedCrtGrad = null;
-    let cachedRainGrad = null;
-    let cachedLiquidGrads = null;
-    let cachedFlowGrad = null;
 
     function getPalette() {
       const bgObj = FURINAPLAYER_BG_MODES.find(b => b.id === mode);
       return bgObj?.swatches || ['#60a5fa', '#a78bfa', '#f472b6', '#38bdf8', '#34d399', '#0f172a'];
-    }
-
-    function ensureResizeObserver(canvas) {
-      if (!canvas) return;
-      if (!bgResizeObserver && typeof ResizeObserver !== 'undefined') {
-        bgResizeObserver = new ResizeObserver((entries) => {
-          for (const entry of entries) {
-            const rect = entry.contentRect;
-            cachedW = Math.max(320, Math.round(rect.width * 0.5));
-            cachedH = Math.max(180, Math.round(rect.height * 0.5));
-          }
-        });
-        bgResizeObserver.observe(canvas);
-      }
-      if (!cachedW || !cachedH) {
-        const rect = canvas.getBoundingClientRect();
-        cachedW = Math.max(320, Math.round((rect.width || 640) * 0.5));
-        cachedH = Math.max(180, Math.round((rect.height || 360) * 0.5));
-      }
-    }
-
-    function ensureCachedGradients(ctx, pal, w, h) {
-      const key = `${mode}|${pal.join(',')}|${w}x${h}`;
-      if (gradientCacheKey === key) return;
-      gradientCacheKey = key;
-
-      cachedCrtGrad = ctx.createLinearGradient(0, -24, 0, 24);
-      cachedCrtGrad.addColorStop(0, 'transparent');
-      cachedCrtGrad.addColorStop(0.5, pal[0]);
-      cachedCrtGrad.addColorStop(1, 'transparent');
-
-      cachedRainGrad = ctx.createLinearGradient(0, -22, 0, 0);
-      cachedRainGrad.addColorStop(0, 'transparent');
-      cachedRainGrad.addColorStop(1, pal[0]);
-
-      const rad = Math.min(w, h) * 0.44;
-      cachedLiquidGrads = [0, 1, 2, 3].map((i) => {
-        const g = ctx.createRadialGradient(0, 0, 10, 0, 0, rad);
-        g.addColorStop(0, pal[i % 4]);
-        g.addColorStop(1, 'transparent');
-        return { grad: g, rad };
-      });
-
-      cachedFlowGrad = ctx.createLinearGradient(0, 0, w * 0.7, h);
-      cachedFlowGrad.addColorStop(0, 'transparent');
-      cachedFlowGrad.addColorStop(0.5, pal[0]);
-      cachedFlowGrad.addColorStop(1, 'transparent');
     }
 
     function initModeState(w, h) {
@@ -1705,7 +1645,6 @@
 
     function drawFrame(ctx, w, h, t) {
       const pal = getPalette();
-      ensureCachedGradients(ctx, pal, w, h);
       ctx.clearRect(0, 0, w, h);
 
       if (mode === 'sakura') {
@@ -1779,12 +1718,13 @@
           ctx.fillRect(0, y, w, 2);
         }
         const scanY = (t * 0.08) % (h + 60) - 30;
-        ctx.save();
-        ctx.translate(0, scanY);
-        ctx.fillStyle = cachedCrtGrad;
+        const grad = ctx.createLinearGradient(0, scanY - 24, 0, scanY + 24);
+        grad.addColorStop(0, 'transparent');
+        grad.addColorStop(0.5, pal[0]);
+        grad.addColorStop(1, 'transparent');
+        ctx.fillStyle = grad;
         ctx.globalAlpha = 0.35;
-        ctx.fillRect(0, -24, w, 48);
-        ctx.restore();
+        ctx.fillRect(0, scanY - 24, w, 48);
       } else if (mode === 'coverPixelTiles') {
         const step = 30;
         for (let x = step / 2; x < w; x += step) {
@@ -1838,15 +1778,15 @@
           ctx.fillRect(i * bw + 2, h - bh - 4, Math.max(4, bw - 4), 2.5);
         }
       } else if (mode === 'coverPixelRain') {
-        ctx.fillStyle = cachedRainGrad;
-        ctx.globalAlpha = 0.52;
         for (const p of particles) {
           p.y += p.vy * 2.4;
           if (p.y > h + 24) { p.y = -24; p.x = Math.random() * w; }
-          ctx.save();
-          ctx.translate(p.x, p.y);
-          ctx.fillRect(0, -22, 3, 22);
-          ctx.restore();
+          const g = ctx.createLinearGradient(p.x, p.y - 22, p.x, p.y);
+          g.addColorStop(0, 'transparent');
+          g.addColorStop(1, p.c);
+          ctx.fillStyle = g;
+          ctx.globalAlpha = 0.52;
+          ctx.fillRect(p.x, p.y - 22, 3, 22);
         }
       } else if (mode === 'coverTetris' && gridState) {
         const cw = w / gridState.cols;
@@ -1888,15 +1828,15 @@
         for (let i = 0; i < 4; i++) {
           const bx = w * (0.25 + 0.5 * (0.5 + 0.5 * Math.sin(t * 0.0005 + i * 1.7)));
           const by = h * (0.25 + 0.5 * (0.5 + 0.5 * Math.cos(t * 0.0006 + i * 1.3)));
-          const entry = cachedLiquidGrads[i];
-          ctx.save();
-          ctx.translate(bx, by);
-          ctx.fillStyle = entry.grad;
+          const rad = Math.min(w, h) * 0.44;
+          const grad = ctx.createRadialGradient(bx, by, 10, bx, by, rad);
+          grad.addColorStop(0, pal[i % 4]);
+          grad.addColorStop(1, 'transparent');
+          ctx.fillStyle = grad;
           ctx.globalAlpha = 0.34;
           ctx.beginPath();
-          ctx.arc(0, 0, entry.rad, 0, Math.PI * 2);
+          ctx.arc(bx, by, rad, 0, Math.PI * 2);
           ctx.fill();
-          ctx.restore();
         }
       } else if (mode === 'coverLiquid') {
         for (let r = 0; r < 4; r++) {
@@ -1912,14 +1852,15 @@
           ctx.stroke();
         }
       } else if (mode === 'flowingLight') {
-        ctx.fillStyle = cachedFlowGrad;
-        ctx.globalAlpha = 0.22;
         for (let i = 0; i < 3; i++) {
-          const x0 = w * (0.1 + 0.6 * (0.5 + 0.5 * Math.sin(t * 0.0004 + i * 2.1)));
-          ctx.save();
-          ctx.translate(x0 - w * 0.35, 0);
-          ctx.fillRect(0, 0, w * 0.7, h);
-          ctx.restore();
+          const x0 = w * (0.1 + 0.8 * (0.5 + 0.5 * Math.sin(t * 0.0004 + i * 2.1)));
+          const grad = ctx.createLinearGradient(x0, 0, w - x0, h);
+          grad.addColorStop(0, 'transparent');
+          grad.addColorStop(0.5, pal[i % 4]);
+          grad.addColorStop(1, 'transparent');
+          ctx.fillStyle = grad;
+          ctx.globalAlpha = 0.22;
+          ctx.fillRect(0, 0, w, h);
         }
       } else if (mode === 'coverPrism') {
         for (let i = 0; i < 6; i++) {
@@ -2072,7 +2013,7 @@
     }
 
     function loop(ts) {
-      if (document.hidden || !els.furinaPlayerBgCanvas || els.furinaPlayerBgCanvas.hidden) {
+      if (!els.furinaPlayerBgCanvas || els.furinaPlayerBgCanvas.hidden) {
         rafId = 0;
         return;
       }
@@ -2080,9 +2021,9 @@
       if (ts - lastTs < 33) return;
       lastTs = ts;
       const canvas = els.furinaPlayerBgCanvas;
-      ensureResizeObserver(canvas);
-      const targetW = cachedW || 320;
-      const targetH = cachedH || 180;
+      const rect = canvas.getBoundingClientRect();
+      const targetW = Math.max(320, Math.round(rect.width * 0.5));
+      const targetH = Math.max(180, Math.round(rect.height * 0.5));
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -2091,20 +2032,6 @@
       const ctx = canvas.getContext('2d');
       if (ctx) drawFrame(ctx, canvas.width, canvas.height, ts);
     }
-
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-      } else {
-        const bgItem = FURINAPLAYER_BG_MODES.find(b => b.id === mode);
-        if (bgItem && bgItem.kind === 'canvas' && els.furinaPlayerBgCanvas && !els.furinaPlayerBgCanvas.hidden && !rafId) {
-          rafId = requestAnimationFrame(loop);
-        }
-      }
-    });
 
     return {
       setMode(nextMode) {
@@ -2123,9 +2050,8 @@
           return;
         }
         els.furinaPlayerBgCanvas.hidden = false;
-        ensureResizeObserver(els.furinaPlayerBgCanvas);
-        initModeState(cachedW || els.furinaPlayerBgCanvas.width || 640, cachedH || els.furinaPlayerBgCanvas.height || 360);
-        if (!document.hidden && !rafId) rafId = requestAnimationFrame(loop);
+        initModeState(els.furinaPlayerBgCanvas.width || 640, els.furinaPlayerBgCanvas.height || 360);
+        if (!rafId) rafId = requestAnimationFrame(loop);
       }
     };
   })();
@@ -2146,7 +2072,7 @@
     if (notify) {
       showToast(`${getLocalizedPresetName(item)}`);
     }
-    renderStyleGalleryIfOpen();
+    renderStyleGallery();
     updateFurinaPlayerPresetBadge();
   }
 
@@ -2373,10 +2299,10 @@
     if (previewPrefix === 'style') {
       const img = document.createElement('img');
       img.className = 'gallery-thumb-img';
-      img.loading = 'lazy';
+      img.decoding = 'async';
       img.alt = label;
       const safeId = String(item.id || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-      img.src = `previews/style_${safeId}.png`;
+      img.src = `previews/style_${safeId}.png?v=fp4`;
       img.onerror = () => {
         img.remove();
       };
@@ -2399,12 +2325,6 @@
       onClick();
     });
     return card;
-  }
-
-  function renderStyleGalleryIfOpen() {
-    if (els.pptStyleGalleryPopover && !els.pptStyleGalleryPopover.hidden) {
-      renderStyleGallery();
-    }
   }
 
   function renderStyleGallery() {
@@ -2517,6 +2437,9 @@
       setTextIfDiff(els.mTrackTitle, title);
       setTextIfDiff(els.mTrackArtist, artist);
       setTextIfDiff(els.mTrackAlbum, album);
+      if (window.FurinaPlayerLyricsStage) {
+        window.FurinaPlayerLyricsStage.setTrack(track, state.currentCoverUrl, state.extractedPalette);
+      }
     }
 
     // Cover art application: upgrade to high-resolution large (768x768) and deduplicate by trackId
@@ -2558,44 +2481,6 @@
   }
 
   let pendingCoverToken = 0;
-  let lastBlurredSourceUrl = '';
-  let cachedBlurredDataUrl = '';
-  function generatePreBlurredCoverDataUrl(img, url) {
-    if (!img || !img.naturalWidth || !img.naturalHeight) return url;
-    if (url && url === lastBlurredSourceUrl && cachedBlurredDataUrl) {
-      return cachedBlurredDataUrl;
-    }
-    try {
-      const tiny = document.createElement('canvas');
-      tiny.width = 40;
-      tiny.height = 40;
-      const tCtx = tiny.getContext('2d');
-      if (!tCtx) return url;
-      tCtx.drawImage(img, 0, 0, 40, 40);
-
-      const out = document.createElement('canvas');
-      out.width = 128;
-      out.height = 128;
-      const oCtx = out.getContext('2d');
-      if (!oCtx) return url;
-      oCtx.imageSmoothingEnabled = true;
-      oCtx.imageSmoothingQuality = 'high';
-      oCtx.drawImage(tiny, 0, 0, 128, 128);
-      oCtx.globalAlpha = 0.25;
-      oCtx.drawImage(tiny, -6, -6, 140, 140);
-      oCtx.drawImage(tiny, 6, -6, 116, 140);
-      oCtx.drawImage(tiny, -6, 6, 140, 116);
-      oCtx.globalAlpha = 1;
-
-      const dataUrl = out.toDataURL('image/jpeg', 0.82);
-      lastBlurredSourceUrl = url;
-      cachedBlurredDataUrl = dataUrl;
-      return dataUrl;
-    } catch {
-      return url;
-    }
-  }
-
   function applyCoverArt(url, trackId = null) {
     if (!url || typeof url !== 'string') return;
     // Reject tiny cross-mod WebP thumbnails (<12KB) when we already have a cover
@@ -2618,7 +2503,6 @@
     }
 
     state.currentCoverUrl = url;
-    state.currentRawCoverUrl = url;
     if (effTrackId) lastCoverTrackId = effTrackId;
 
     const myToken = ++pendingCoverToken;
@@ -2635,12 +2519,12 @@
       if (els.amCoverImg && els.amCoverImg.getAttribute('src') !== url) {
         els.amCoverImg.src = url;
       }
-      const blurredUrl = preImg.naturalWidth > 0 ? generatePreBlurredCoverDataUrl(preImg, url) : url;
-      state.currentBlurredCoverUrl = blurredUrl;
-      const bgSrc = state.settings.bgBlur === 0 ? url : blurredUrl;
-      const nextBg = `url("${bgSrc}")`;
+      const nextBg = `url("${url}")`;
       if (els.slideBgCover && els.slideBgCover.style.backgroundImage !== nextBg) {
         els.slideBgCover.style.backgroundImage = nextBg;
+      }
+      if (window.FurinaPlayerLyricsStage) {
+        window.FurinaPlayerLyricsStage.setTrack(state.currentTrack, url, state.extractedPalette);
       }
       // Only sync the slide thumbnail that matches the exact track currently being updated
       if (effTrackId) {
@@ -2810,6 +2694,10 @@
       const base = gradeAppleMusicColor(primary, 0.10, 0.15, 0.35, 0.65, 0);
 
       // Scope CSS variables directly to amFluidMeshBg & pptSlide (avoid mutating document.documentElement!)
+      state.extractedPalette = { c1, c2, c3, c4, c5, base, primary };
+      if (window.FurinaPlayerLyricsStage) {
+        window.FurinaPlayerLyricsStage.setPalette(state.extractedPalette);
+      }
       const targets = [els.amFluidMeshBg, els.pptSlide].filter(Boolean);
       for (const target of targets) {
         target.style.setProperty('--am-theme-c1', `rgba(${c1.r}, ${c1.g}, ${c1.b}, 0.88)`);
@@ -2887,6 +2775,9 @@
     }
 
     updateClock(state.playback.positionSeconds, state.playback.durationSeconds);
+    if (window.FurinaPlayerLyricsStage) {
+      window.FurinaPlayerLyricsStage.setPlayback(state.playback);
+    }
   }
 
   let isDraggingProgress = false;
@@ -2935,6 +2826,9 @@
 
     // Sync active lyric line
     syncLyricsWithTime(posSec * 1000);
+    if (window.FurinaPlayerLyricsStage) {
+      window.FurinaPlayerLyricsStage.setPlayback(state.playback);
+    }
   }
 
   // --- Synchronized Lyrics Display ---
@@ -2942,8 +2836,7 @@
   function setLyricsData(lyrics) {
     if (!lyrics) return;
     const lines = Array.isArray(lyrics.lines) ? lyrics.lines : [];
-    const tid = state.currentTrack?.id || lyrics.trackId || '';
-    const hash = `${tid}_${lyrics.kind || 'synced'}_${lines.length}_${lines[0]?.text || ''}_${lines[lines.length - 1]?.text || ''}`;
+    const hash = `${lyrics.kind || 'synced'}_${lines.length}_${lines[0]?.text || ''}_${lines[lines.length - 1]?.text || ''}`;
     if (hash === lastLyricsHash && state.lyrics.lines && state.lyrics.lines.length > 0) {
       // Deduplicated: same lyrics already loaded, do not wipe DOM or reset stats!
       return;
@@ -2957,15 +2850,16 @@
       if (lyrics.kind === 'instrumental') {
         els.lyricStateHint.textContent = '纯音乐伴奏';
       } else if (state.lyrics.lines.length > 0) {
-        els.lyricStateHint.textContent = lyrics.kind === 'plain' ? `纯文本歌词 (${state.lyrics.lines.length} 行)` : `同步歌词 (${state.lyrics.lines.length} 行)`;
+        els.lyricStateHint.textContent = `同步歌词 (${state.lyrics.lines.length} 行)`;
       } else {
-        els.lyricStateHint.textContent = '暂无歌词';
+        els.lyricStateHint.textContent = '纯文本歌词';
       }
     }
 
     renderLyricsList();
-    syncLyricsWithTime((state.playback.positionSeconds || 0) * 1000, true);
-    if (!state.playback.positionSeconds) {
+    if (state.playback.positionSeconds) {
+      syncLyricsWithTime(state.playback.positionSeconds * 1000);
+    } else {
       updateLyricWordStats(-1);
     }
   }
@@ -3095,6 +2989,10 @@
         });
       }
     }
+
+    if (window.FurinaPlayerLyricsStage) {
+      window.FurinaPlayerLyricsStage.setLyrics(state.lyrics);
+    }
   }
 
   function syncLyricsWithTime(currentMs, force = false) {
@@ -3110,8 +3008,7 @@
       }
     }
 
-    if ((activeIdx !== state.lyrics.currentIndex || force) && lines.length > 0) {
-      const focusIdx = activeIdx >= 0 ? activeIdx : 0;
+    if ((activeIdx !== state.lyrics.currentIndex || force) && activeIdx >= 0) {
       state.lyrics.currentIndex = activeIdx;
       updateLyricWordStats(activeIdx);
       const curLayout = state.settings.slideLayout || 'ppt-vinyl';
@@ -3120,17 +3017,17 @@
       if (els.lyricsLinesList) {
         const allRows = els.lyricsLinesList.querySelectorAll('.lyric-row');
         allRows.forEach((r, idx) => {
-          const isActive = (activeIdx >= 0 && idx === activeIdx);
+          const isActive = (idx === activeIdx);
           if (r.classList.contains('active') !== isActive) {
             r.classList.toggle('active', isActive);
           }
-          const dist = Math.abs(idx - focusIdx);
+          const dist = Math.abs(idx - activeIdx);
           const distBucket = dist <= 3 ? String(dist) : 'far';
           if (r.dataset.focusDistance !== distBucket) {
             r.dataset.focusDistance = distBucket;
           }
         });
-        const activeEl = allRows[focusIdx];
+        const activeEl = allRows[activeIdx];
         if (activeEl && els.lyricsScrollContainer && curLayout === 'ppt-vinyl') {
           const containerH = els.lyricsScrollContainer.clientHeight;
           const targetTop = activeEl.offsetTop - (containerH / 2) + (activeEl.clientHeight / 2);
@@ -3171,6 +3068,12 @@
           els.amLyricsScroll.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
         }
       }
+
+      if (window.FurinaPlayerLyricsStage && state.settings.furinaPlayerPageStyle !== 'none') {
+        window.FurinaPlayerLyricsStage.syncTime(currentMs, activeIdx, force);
+      }
+    } else if (window.FurinaPlayerLyricsStage && state.settings.furinaPlayerPageStyle !== 'none') {
+      window.FurinaPlayerLyricsStage.syncTime(currentMs, activeIdx, force);
     }
   }
 
@@ -3284,43 +3187,8 @@
     }
   }
 
-  let thumbCoverObserver = null;
-  function ensureThumbCoverObserver() {
-    if (thumbCoverObserver || typeof IntersectionObserver === 'undefined') return null;
-    thumbCoverObserver = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        const card = entry.target;
-        thumbCoverObserver.unobserve(card);
-        const img = card.querySelector('img.thumb-slide-bg');
-        if (img && img.dataset.src && !img.getAttribute('src')) {
-          img.src = img.dataset.src;
-          delete img.dataset.src;
-        } else {
-          const reqUrl = card.dataset.pendingRemoteCover;
-          if (reqUrl) {
-            delete card.dataset.pendingRemoteCover;
-            sendModBridge('furinaplayer:powerpoint:requestCover', {
-              trackId: card.dataset.trackId || null,
-              queueId: card.dataset.queueId || null,
-              url: reqUrl,
-              isThumb: true
-            });
-          }
-        }
-      }
-    }, {
-      root: els.thumbnailsList || null,
-      rootMargin: '220px 0px'
-    });
-    return thumbCoverObserver;
-  }
-
   function renderSlideThumbnails() {
     if (!els.thumbnailsList) return;
-    if (thumbCoverObserver) {
-      thumbCoverObserver.disconnect();
-    }
     els.thumbnailsList.innerHTML = '';
 
     const items = state.queue.items || [];
@@ -3336,14 +3204,12 @@
       return;
     }
 
-    const frag = document.createDocumentFragment();
     items.forEach((item, index) => {
       const slideNum = index + 1;
       const isActive = index === state.queue.currentIndex;
       const card = createThumbnailCard(slideNum, item, isActive);
-      frag.appendChild(card);
+      els.thumbnailsList.appendChild(card);
     });
-    els.thumbnailsList.appendChild(frag);
   }
 
   function createThumbnailCard(slideNum, item, isActive) {
@@ -3369,49 +3235,35 @@
     if (typeof rawCover === 'string' && rawCover.includes('furinaplayer-cover://thumb/')) {
       rawCover = rawCover.replace('furinaplayer-cover://thumb/', 'furinaplayer-cover://album/');
     }
-    let coverSrc = (trackId ? queueCoverCache.get(trackId) : '') || '';
+    let coverSrc = (trackId ? queueCoverCache.get(trackId) : '') || (queueId ? queueCoverCache.get(queueId) : '') || (rawCover ? queueCoverCache.get(rawCover) : '') || '';
     if (!coverSrc) {
-      if (rawCover.startsWith('data:') || rawCover.startsWith('furinaplayer-cover:') || rawCover.startsWith('furina-theme:')) {
+      if (rawCover.startsWith('data:') || rawCover.startsWith('furinaplayer-cover:')) {
         coverSrc = rawCover;
       } else if (isActive && state.currentCoverUrl && (trackId && (state.currentTrack?.id === trackId || state.playback?.currentTrackId === trackId))) {
         coverSrc = state.currentCoverUrl;
       }
     }
 
-    const observer = ensureThumbCoverObserver();
     if (coverSrc) {
       const img = document.createElement('img');
       img.className = 'thumb-slide-bg';
-      img.loading = 'lazy';
-      img.decoding = 'async';
+      img.src = coverSrc;
       img.alt = '';
-      if (observer && !isActive) {
-        img.dataset.src = coverSrc;
-        card.appendChild(img);
-        observer.observe(wrap);
-      } else {
-        img.src = coverSrc;
-        card.appendChild(img);
-      }
+      card.appendChild(img);
     } else {
       const placeholder = document.createElement('div');
       placeholder.className = 'thumb-slide-bg thumb-placeholder';
       placeholder.innerHTML = '<svg viewBox="0 0 64 64" class="ico fluent-svg" fill="none"><defs><linearGradient id="fl90_note_grad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#b4b2af"/><stop offset="100%" stop-color="#797775"/></linearGradient></defs><rect x="6" y="6" width="52" height="52" rx="10" fill="#e1dfdd" fill-opacity="0.2" stroke="#8a8886" stroke-width="2" stroke-dasharray="4 4"/><circle cx="32" cy="32" r="14" fill="#a19f9d" fill-opacity="0.3"/><circle cx="32" cy="32" r="5" fill="#8a8886"/><path d="M42 20v18a6 6 0 1 1-5-5.9V26l-14 3v13a6 6 0 1 1-5-5.9V24a3 3 0 0 1 2.4-2.9l18-3.9a3 3 0 0 1 3.6 2.8z" fill="url(#fl90_note_grad)"/></svg>';
       card.appendChild(placeholder);
 
-      // Defer remote cover request until thumbnail card nears viewport
+      // Request host bridge to resolve remote streaming cover into CSP-allowed dataUrl
       if (rawCover && (rawCover.startsWith('http://') || rawCover.startsWith('https://'))) {
-        if (observer) {
-          wrap.dataset.pendingRemoteCover = rawCover;
-          observer.observe(wrap);
-        } else {
-          sendModBridge('furinaplayer:powerpoint:requestCover', {
-            trackId,
-            queueId,
-            url: rawCover,
-            isThumb: true
-          });
-        }
+        sendModBridge('furinaplayer:powerpoint:requestCover', {
+          trackId,
+          queueId,
+          url: rawCover,
+          isThumb: true
+        });
       }
     }
 
@@ -4579,6 +4431,30 @@
       state.audio.engine = status.outputDevice || (status.outputFacts?.delivery === 'local' ? 'FurinaPlayer Core Audio' : 'DirectSound');
       setTextIfDiff(els.propBackend, state.audio.engine);
     }
+    if (window.FurinaPlayerLyricsStage) {
+      const parseNum = (v) => {
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+        const n = parseFloat(String(v ?? '').replace(/[^0-9.]/g, ''));
+        return Number.isFinite(n) ? n : undefined;
+      };
+      const rawSr = parseNum(status.fileSampleRate ?? status.sampleRate);
+      const srHz = rawSr ? (rawSr < 500 ? Math.round(rawSr * 1000) : Math.round(rawSr)) : undefined;
+      const bd = parseNum(status.bitDepth);
+      const rawBr = parseNum(status.bitrate);
+      const brKbps = rawBr ? (rawBr > 10000 ? Math.round(rawBr / 1000) : Math.round(rawBr)) : undefined;
+      let chNum = typeof status.channels === 'number' ? status.channels : parseNum(status.channels);
+      if (!chNum && typeof status.channels === 'string' && status.channels.includes('双')) chNum = 2;
+      window.FurinaPlayerLyricsStage.setAudioMeta({
+        codec: status.codec ? String(status.codec).toUpperCase() : undefined,
+        sampleRate: srHz,
+        bitDepth: bd ? Math.round(bd) : undefined,
+        channels: chNum ? Math.round(chNum) : undefined,
+        bitrateKbps: brKbps,
+        outputDevice: status.outputDevice || status.outputDeviceName || state.audio.engine || undefined,
+        outputBackend: status.outputFacts?.delivery || status.engine || state.audio.engine || undefined,
+        outputMode: status.outputMode || undefined
+      });
+    }
   }
 
   function updateAudioLevels(peakDb, rmsDb) {
@@ -4591,6 +4467,9 @@
       const pct = Math.round(((clamped + 60) / 60) * 100);
       els.vuMeterFill.style.width = `${pct}%`;
       els.vuDbText.textContent = `${peakDb.toFixed(1)} dBFS`;
+    }
+    if (window.FurinaPlayerLyricsStage) {
+      window.FurinaPlayerLyricsStage.setAudioLevel(peakDb, rmsDb);
     }
   }
 
@@ -5666,6 +5545,8 @@
           if (msg.queue && Array.isArray(msg.queue.items) && msg.queue.items.length > 0) {
             if (msg.queue.currentQueueId) state.queue.currentQueueId = msg.queue.currentQueueId;
             updateQueueList(msg.queue.items, false);
+          } else if (!state.queue.items || state.queue.items.length <= 1) {
+            requestFullQueue();
           }
           if (msg.currentTrack) updateTrackMetadata(msg.currentTrack);
           break;
@@ -5675,12 +5556,71 @@
           break;
 
         case 'furinaplayer:workshop-ui:clock':
-          updateClock(msg.positionSeconds, msg.durationSeconds);
+          if (msg.clock && typeof msg.clock === 'object') {
+            if (msg.clock.state && msg.clock.state !== state.playback.state) {
+              updatePlaybackState({
+                state: msg.clock.state,
+                positionSeconds: msg.clock.positionSeconds ?? msg.positionSeconds,
+                durationSeconds: msg.clock.durationSeconds ?? msg.durationSeconds
+              });
+              break;
+            }
+            updateClock(msg.clock.positionSeconds ?? msg.positionSeconds, msg.clock.durationSeconds ?? msg.durationSeconds);
+          } else {
+            updateClock(msg.positionSeconds, msg.durationSeconds);
+          }
           break;
 
         case 'furinaplayer:workshop-ui:audio':
           if (msg.levels) {
-            updateAudioLevels(msg.levels.peakDb || -60, msg.levels.rmsDb || -60);
+            updateAudioLevels(msg.levels.peakDb ?? -60, msg.levels.rmsDb ?? -60);
+          }
+          if (window.FurinaPlayerLyricsStage) {
+            if (msg.audio && typeof msg.audio === 'object') {
+              window.FurinaPlayerLyricsStage.setAudioMeta({
+                codec: msg.audio.codec ? String(msg.audio.codec).toUpperCase() : undefined,
+                sampleRate: typeof msg.audio.sampleRate === 'number' ? msg.audio.sampleRate : undefined,
+                bitDepth: typeof msg.audio.bitDepth === 'number' ? msg.audio.bitDepth : undefined,
+                channels: typeof msg.audio.channels === 'number' ? msg.audio.channels : undefined,
+                outputDevice: msg.audio.outputDevice || undefined,
+                outputBackend: msg.audio.outputBackend || undefined,
+                outputMode: msg.audio.outputMode || undefined
+              });
+            }
+            if (msg.spectrum && Array.isArray(msg.spectrum.bands)) {
+              window.FurinaPlayerLyricsStage.setSpectrum(msg.spectrum.bands, msg.spectrum.energy);
+            }
+          }
+          break;
+
+        case 'furinaplayer:workshop-ui:cover':
+          if (msg.coverUrl) {
+            applyCoverArt(msg.coverUrl, msg.trackId || null);
+          }
+          break;
+
+        case 'furinaplayer:audition:audioStatus':
+          if (msg.status && window.FurinaPlayerLyricsStage) {
+            const st = msg.status;
+            const br = typeof st.bitrate === 'number' && st.bitrate > 0
+              ? (st.bitrate > 10000 ? Math.round(st.bitrate / 1000) : Math.round(st.bitrate))
+              : undefined;
+            window.FurinaPlayerLyricsStage.setAudioMeta({
+              codec: st.codec ? String(st.codec).toUpperCase() : undefined,
+              sampleRate: typeof st.fileSampleRate === 'number' && st.fileSampleRate > 0 ? st.fileSampleRate : (typeof st.sampleRate === 'number' ? st.sampleRate : undefined),
+              deviceSampleRate: typeof st.actualDeviceSampleRate === 'number' && st.actualDeviceSampleRate > 0 ? st.actualDeviceSampleRate : undefined,
+              bitDepth: typeof st.bitDepth === 'number' && st.bitDepth > 0 ? st.bitDepth : undefined,
+              channels: typeof st.channels === 'number' && st.channels > 0 ? st.channels : undefined,
+              bitrateKbps: br,
+              outputDevice: st.outputDeviceName || undefined,
+              outputMode: st.outputMode || undefined
+            });
+          }
+          break;
+
+        case 'furinaplayer:audition:envelopeData':
+          if (window.FurinaPlayerLyricsStage) {
+            window.FurinaPlayerLyricsStage.setEnvelope(msg);
           }
           break;
 
@@ -5702,7 +5642,7 @@
           if (msg.coverDataUrl) {
             applyCoverArt(msg.coverDataUrl, msg.trackId || null);
             if (msg.trackId) {
-              setQueueCoverCache(msg.trackId, msg.coverDataUrl);
+              queueCoverCache.set(msg.trackId, msg.coverDataUrl);
               updateThumbnailCardCover(msg.trackId, null, null, msg.coverDataUrl);
             }
           }
@@ -5710,8 +5650,9 @@
 
         case 'furinaplayer:powerpoint:queueCoverItem':
           if (msg.coverDataUrl) {
-            if (msg.trackId) setQueueCoverCache(msg.trackId, msg.coverDataUrl);
-            else if (msg.queueId) setQueueCoverCache(msg.queueId, msg.coverDataUrl);
+            if (msg.trackId) queueCoverCache.set(msg.trackId, msg.coverDataUrl);
+            if (msg.queueId) queueCoverCache.set(msg.queueId, msg.coverDataUrl);
+            if (msg.rawUrl) queueCoverCache.set(msg.rawUrl, msg.coverDataUrl);
             updateThumbnailCardCover(msg.trackId, msg.queueId, msg.rawUrl, msg.coverDataUrl);
           }
           break;
@@ -5891,10 +5832,19 @@
   let hostSystemFontsLoaded = false;
 
   function initSystemFonts() {
-    if (!hostSystemFontsLoaded) {
-      populateFontSelector(['PingFang SC', 'Hiragino Sans GB', 'SF Pro Text', 'Helvetica Neue', 'Arial', 'Georgia']);
+    const detected = detectInstalledSystemFonts();
+    if (detected && detected.length > 0 && !hostSystemFontsLoaded) {
+      populateFontSelector(detected);
     }
     sendModBridge('furinaplayer:powerpoint:getSystemFonts');
+    if (typeof window.queryLocalFonts === 'function') {
+      window.queryLocalFonts().then(fonts => {
+        if (hostSystemFontsLoaded) return;
+        const set = new Set(detected);
+        fonts.forEach(f => { if (f.family) set.add(f.family); });
+        populateFontSelector(Array.from(set).sort());
+      }).catch(() => {});
+    }
   }
 
   function populateFontSelector(fonts) {
@@ -5975,6 +5925,7 @@
     // 1. Synchronous Cache Restore
     loadAndApplyPresetSettings();
     loadAndApplyLyricsFontSettings();
+    if (typeof renderStyleGallery === 'function') renderStyleGallery();
     if (typeof updateFurinaPlayerPresetBadge === 'function') updateFurinaPlayerPresetBadge();
 
     // 2. Workshop Native Host Persistent Storage
